@@ -8,8 +8,8 @@ use crate::driver::spyder::{CmdSet, SpyderWorker, XyzReading};
 use crate::icc::{
     bt1886_params, ciede2000, compute_vcgt_tables, eotf_target_luminance,
     evaluate_grayscale_de00, evaluate_verification_patch_de00, generate_profile_from_measurements,
-    sanitize_black_xyz, xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget,
-    EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
+    refine_profile_from_verification, sanitize_black_xyz, xyz_to_lab, CalibrationMeasurements,
+    ColorGamut, DisplayTarget, EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
 };
 
 /// Package version from `Cargo.toml`, displayed on the main console and embedded in debug logs.
@@ -453,6 +453,68 @@ impl PatchPreset {
     }
 }
 
+/// Full 21-patch Saturation Sweep & ColorChecker verification target table (sRGB 8-bit).
+const STUDIO_VERIFICATION_SPECS: &[(&str, [u8; 3])] = &[
+    // Primary & Secondary Saturation / Luminance Sweeps
+    ("SAT RED 50% (R+W MIX)", [255, 128, 128]),
+    ("SAT GREEN 50% (G+W MIX)", [128, 255, 128]),
+    ("SAT BLUE 50% (B+W MIX)", [128, 128, 255]),
+    ("CYAN SECONDARY 100%", [0, 255, 255]),
+    ("CYAN SAT 50%", [128, 255, 255]),
+    ("CYAN DRIVE 50%", [0, 128, 128]),
+    ("MAGENTA SECONDARY 100%", [255, 0, 255]),
+    ("MAGENTA SAT 50%", [255, 128, 255]),
+    ("MAGENTA DRIVE 50%", [128, 0, 128]),
+    ("YELLOW SECONDARY 100%", [255, 255, 0]),
+    ("YELLOW SAT 50%", [255, 255, 128]),
+    ("YELLOW DRIVE 50%", [128, 128, 0]),
+    // Classic ColorChecker Reference Patches (sRGB 8-bit)
+    ("CC01 // DARK SKIN", [115, 82, 68]),
+    ("CC02 // LIGHT SKIN", [194, 150, 130]),
+    ("CC03 // BLUE SKY", [98, 122, 157]),
+    ("CC04 // FOLIAGE", [87, 108, 67]),
+    ("CC05 // BLUE FLOWER", [133, 128, 177]),
+    ("CC06 // BLUISH GREEN", [103, 189, 170]),
+    ("CC07 // ORANGE", [214, 126, 44]),
+    ("CC12 // ORANGE YELLOW", [224, 163, 46]),
+    ("CC18 // CYAN", [8, 133, 161]),
+];
+
+/// Fast 5-patch ColorChecker subset for quick post-ICC verification sweeps.
+const FAST_VERIFICATION_SPECS: &[(&str, [u8; 3])] = &[
+    ("CC02 // LIGHT SKIN", [194, 150, 130]),
+    ("CC03 // BLUE SKY", [98, 122, 157]),
+    ("CC06 // BLUISH GREEN", [103, 189, 170]),
+    ("CC07 // ORANGE", [214, 126, 44]),
+    ("CC18 // CYAN", [8, 133, 161]),
+];
+
+/// Selectable patch depth for Post-ICC Verification sweeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum VerifySuite {
+    /// 19 patches: Black, White, R/G/B, 9-step grayscale (10%..90%), and 5 key ColorChecker patches.
+    #[default]
+    Fast19,
+    /// 35 patches: Black, White, R/G/B, 9-step grayscale (10%..90%), and all 21 Saturation & ColorChecker patches.
+    Full35,
+}
+
+impl VerifySuite {
+    fn patch_count(self) -> usize {
+        match self {
+            Self::Fast19 => 19,
+            Self::Full35 => 35,
+        }
+    }
+
+    fn button_label(self) -> &'static str {
+        match self {
+            Self::Fast19 => " [ 19-PATCH FAST (9 GRAY + 5 CC) ] ",
+            Self::Full35 => " [ 35-PATCH FULL (9 GRAY + 21 SAT & COLORCHECKER) ] ",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PatchSpec {
     label: &'static str,
@@ -590,33 +652,7 @@ fn build_calibration_patches(preset: PatchPreset) -> Vec<PatchSpec> {
 
     // 3. Saturation Sweeps (25%, 50%, 75%) & ColorChecker Verification Patches
     if matches!(preset, PatchPreset::Studio54) {
-        let verif_specs: &[(&'static str, [u8; 3])] = &[
-            // Primary & Secondary Saturation / Luminance Sweeps
-            ("SAT RED 50% (R+W MIX)", [255, 128, 128]),
-            ("SAT GREEN 50% (G+W MIX)", [128, 255, 128]),
-            ("SAT BLUE 50% (B+W MIX)", [128, 128, 255]),
-            ("CYAN SECONDARY 100%", [0, 255, 255]),
-            ("CYAN SAT 50%", [128, 255, 255]),
-            ("CYAN DRIVE 50%", [0, 128, 128]),
-            ("MAGENTA SECONDARY 100%", [255, 0, 255]),
-            ("MAGENTA SAT 50%", [255, 128, 255]),
-            ("MAGENTA DRIVE 50%", [128, 0, 128]),
-            ("YELLOW SECONDARY 100%", [255, 255, 0]),
-            ("YELLOW SAT 50%", [255, 255, 128]),
-            ("YELLOW DRIVE 50%", [128, 128, 0]),
-            // Classic ColorChecker Reference Patches (sRGB 8-bit)
-            ("CC01 // DARK SKIN", [115, 82, 68]),
-            ("CC02 // LIGHT SKIN", [194, 150, 130]),
-            ("CC03 // BLUE SKY", [98, 122, 157]),
-            ("CC04 // FOLIAGE", [87, 108, 67]),
-            ("CC05 // BLUE FLOWER", [133, 128, 177]),
-            ("CC06 // BLUISH GREEN", [103, 189, 170]),
-            ("CC07 // ORANGE", [214, 126, 44]),
-            ("CC12 // ORANGE YELLOW", [224, 163, 46]),
-            ("CC18 // CYAN", [8, 133, 161]),
-        ];
-
-        for &(label, rgb) in verif_specs {
+        for &(label, rgb) in STUDIO_VERIFICATION_SPECS {
             let stimulus_rgb = [
                 rgb[0] as f64 / 255.0,
                 rgb[1] as f64 / 255.0,
@@ -637,18 +673,14 @@ fn build_calibration_patches(preset: PatchPreset) -> Vec<PatchSpec> {
     patches
 }
 
-/// Build a fast 19-patch post-ICC verification suite (Black, White, R/G/B primaries,
-/// 9-step grayscale 10%..90%, and 5 key ColorChecker patches) to measure actual post-ICC
-/// display accuracy while the generated profile is active in KWin Wayland.
-fn build_verification_patches() -> Vec<PatchSpec> {
+/// Build a post-ICC verification suite (19-patch Fast or 35-patch Full Saturation + ColorChecker)
+/// to measure actual post-ICC display accuracy while the generated profile is active in KWin Wayland.
+fn build_verification_patches(suite: VerifySuite) -> Vec<PatchSpec> {
     let mut patches = build_calibration_patches(PatchPreset::Standard14);
-    let check_specs: &[(&'static str, [u8; 3])] = &[
-        ("CC02 // LIGHT SKIN", [194, 150, 130]),
-        ("CC03 // BLUE SKY", [98, 122, 157]),
-        ("CC06 // BLUISH GREEN", [103, 189, 170]),
-        ("CC07 // ORANGE", [214, 126, 44]),
-        ("CC18 // CYAN", [8, 133, 161]),
-    ];
+    let check_specs = match suite {
+        VerifySuite::Fast19 => FAST_VERIFICATION_SPECS,
+        VerifySuite::Full35 => STUDIO_VERIFICATION_SPECS,
+    };
     for &(label, rgb) in check_specs {
         let stimulus_rgb = [
             rgb[0] as f64 / 255.0,
@@ -1116,6 +1148,7 @@ fn build_complete_debug_log(
         ColorGamut,
         EotfConfig,
         IccTrcMode,
+        RunMode,
     )>,
     event_log: &[String],
 ) -> String {
@@ -1225,18 +1258,28 @@ fn build_complete_debug_log(
     }
 
     // 4. Complete Calibration Measurements & VCGT Solver Output
-    if let Some((meas, vcgt, paths, cal_disp, cal_gamut, cal_eotf, cal_trc)) = cal_data {
+    if let Some((meas, vcgt, paths, cal_disp, cal_gamut, cal_eotf, cal_trc, cal_mode)) = cal_data {
         let lw = meas.white.y;
         let (_, lb, _) = sanitize_black_xyz(meas);
         let (a, b) = bt1886_params(lw, lb, cal_eotf.gamma_value());
-        let _ = writeln!(out, "--- CALIBRATION RUN SUMMARY ---");
+        let is_verify = cal_mode == RunMode::VerifyActive;
+        if is_verify {
+            let _ = writeln!(out, "--- POST-ICC VERIFICATION RUN SUMMARY ---");
+        } else {
+            let _ = writeln!(out, "--- CALIBRATION RUN SUMMARY ---");
+        }
         let _ = writeln!(out, "Display             : {}", cal_disp.full_name());
         let _ = writeln!(out, "Gamut               : {}", cal_gamut.display_label());
         let _ = writeln!(out, "Target EOTF         : {}", cal_eotf.display_label());
         let _ = writeln!(out, "ICC TRC Mode        : {}", cal_trc.display_label());
+        let gamma_lbl = if is_verify {
+            "Verified Midtone γ  "
+        } else {
+            "Native Midtone γ    "
+        };
         let _ = writeln!(
             out,
-            "Native Midtone γ    : {:.3} (20%–70%)",
+            "{gamma_lbl}: {:.3} (20%–70%)",
             vcgt.measured_midtone_gamma
         );
         let _ = writeln!(
@@ -1280,7 +1323,11 @@ fn build_complete_debug_log(
         let _ = writeln!(out, "  BLUE  : {}", format_reading_detail(&meas.blue));
         let _ = writeln!(out);
 
-        let _ = writeln!(out, "--- GRAYSCALE RAMP & COMPUTED VCGT LUT ---");
+        if is_verify {
+            let _ = writeln!(out, "--- GRAYSCALE RAMP & RESIDUAL TRIM LUT ---");
+        } else {
+            let _ = writeln!(out, "--- GRAYSCALE RAMP & COMPUTED VCGT LUT ---");
+        }
         for &(v, ref reading) in &meas.grayscale {
             let target_y = eotf_target_luminance(v, lw, lb, cal_eotf);
             let (de00_ch, de00_full) = evaluate_grayscale_de00(v, reading, lw, lb, cal_eotf);
@@ -1967,7 +2014,7 @@ fn draw_cie_gamut_graph(
 /// 1) Left chart: Absolute VCGT Transfer Curves (`Output Drive` vs `Input Signal`) for R, G, B.
 /// 2) Right chart: Per-Channel Drive Delta (`Δ% = (VCGT_out - Signal_in) * 100%`) showing the exact
 ///    white-balance and EOTF correction applied across 0%..100%.
-fn draw_vcgt_correction_graph(ui: &mut egui::Ui, vcgt_summary: &VcgtSummary) {
+fn draw_vcgt_correction_graph(ui: &mut egui::Ui, vcgt_summary: &VcgtSummary, is_verify: bool) {
     let amber = egui::Color32::from_rgb(255, 180, 40);
     let dim_amber = egui::Color32::from_rgb(75, 50, 14);
     let grid_amber = egui::Color32::from_rgb(35, 24, 8);
@@ -1981,7 +2028,11 @@ fn draw_vcgt_correction_graph(ui: &mut egui::Ui, vcgt_summary: &VcgtSummary) {
     ui.horizontal_wrapped(|ui| {
         // Chart A: Absolute 1D LUT Curves (R, G, B output vs linear diagonal)
         ui.vertical(|ui| {
-            ui.monospace("1D VCGT LUT TRANSFER CURVES // R, G, B OUTPUT vs UNCORRECTED");
+            if is_verify {
+                ui.monospace("RESIDUAL 1D LUT CURVES // RECOMMENDED POST-ICC TRIM vs 1:1");
+            } else {
+                ui.monospace("1D VCGT LUT TRANSFER CURVES // R, G, B OUTPUT vs UNCORRECTED");
+            }
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(430.0, 210.0), egui::Sense::hover());
             let painter = ui.painter();
@@ -2061,7 +2112,11 @@ fn draw_vcgt_correction_graph(ui: &mut egui::Ui, vcgt_summary: &VcgtSummary) {
 
         // Chart B: VCGT Correction Delta (%) = (VCGT_c(v) - v) * 100%
         ui.vertical(|ui| {
-            ui.monospace("APPLIED VCGT CORRECTION DELTA // ΔDRIVE (%) PER CHANNEL");
+            if is_verify {
+                ui.monospace("MEASURED RESIDUAL ERROR // RECOMMENDED ΔDRIVE (%) TRIM");
+            } else {
+                ui.monospace("APPLIED VCGT CORRECTION DELTA // ΔDRIVE (%) PER CHANNEL");
+            }
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(430.0, 210.0), egui::Sense::hover());
             let painter = ui.painter();
@@ -2379,6 +2434,7 @@ enum AppPhase {
     /// Completed calibration or post-ICC verification telemetry report.
     Report {
         run_mode: RunMode,
+        refinement_pass: u32,
         measurements: CalibrationMeasurements,
         vcgt_summary: VcgtSummary,
         saved_paths: Vec<PathBuf>,
@@ -2386,6 +2442,20 @@ enum AppPhase {
         custom_save_path: String,
         export_status: Option<String>,
     },
+}
+
+/// Persisted state of the most recent calibrated ICC profile in this session so 1-click
+/// closed-loop 2nd-pass refinement can compose post-ICC verification residuals onto it
+/// without losing the original uncalibrated panel primaries (`rXYZ / gXYZ / bXYZ`).
+#[derive(Clone)]
+struct CalibratedProfileState {
+    base_measurements: CalibrationMeasurements,
+    vcgt_summary: VcgtSummary,
+    display: DisplayTarget,
+    gamut: ColorGamut,
+    eotf: EotfConfig,
+    trc_mode: IccTrcMode,
+    refinement_pass: u32,
 }
 
 struct YutaniApp {
@@ -2403,12 +2473,15 @@ struct YutaniApp {
         ColorGamut,
         EotfConfig,
         IccTrcMode,
+        RunMode,
     )>,
+    last_calibrated_profile: Option<CalibratedProfileState>,
     display_target: DisplayTarget,
     color_gamut: ColorGamut,
     eotf: EotfConfig,
     icc_trc_mode: IccTrcMode,
     patch_preset: PatchPreset,
+    verify_suite: VerifySuite,
     oled_windowed_apl: bool,
     apply_panel_ccmx: bool,
     dark_patch_averaging: bool,
@@ -2435,11 +2508,13 @@ impl YutaniApp {
             wayland_env_status: wayland_env,
             last_single_read: None,
             last_calibration: None,
+            last_calibrated_profile: None,
             display_target: default_display,
             color_gamut: ColorGamut::default(),
             eotf: EotfConfig::default(),
             icc_trc_mode: IccTrcMode::default(),
             patch_preset: PatchPreset::default(),
+            verify_suite: VerifySuite::default(),
             oled_windowed_apl: default_display.is_oled(),
             apply_panel_ccmx: false,
             dark_patch_averaging: true,
@@ -2468,6 +2543,7 @@ impl YutaniApp {
             ColorGamut,
             EotfConfig,
             IccTrcMode,
+            RunMode,
         )>,
     ) -> Result<Option<PathBuf>, String> {
         let default_path = default_debug_log_path(self.display_target);
@@ -2482,6 +2558,7 @@ impl YutaniApp {
                         c.4,
                         c.5,
                         c.6,
+                        c.7,
                     )
                 });
                 let cal_data = override_cal.or(fallback_cal);
@@ -2604,7 +2681,9 @@ impl YutaniApp {
         };
 
         if run_mode == RunMode::VerifyActive {
-            let (_, vcgt_summary) = compute_vcgt_tables(&measurements, self.eotf);
+            // Solve uncompensated residual directly against target EOTF (since KWin + ICC are active)
+            let (_, vcgt_summary) =
+                compute_vcgt_tables(&measurements, self.eotf, IccTrcMode::KwinDirectVcgt);
             self.status_log = format!(
                 "POST-ICC VERIFICATION COMPLETE // EFFECTIVE GAMMA = {:.2} (Lw={:.2}, Lb={:.4})",
                 vcgt_summary.measured_midtone_gamma, measurements.white.y, measurements.black.y
@@ -2618,9 +2697,15 @@ impl YutaniApp {
                 self.color_gamut,
                 self.eotf,
                 self.icc_trc_mode,
+                RunMode::VerifyActive,
             ));
             self.phase = AppPhase::Report {
                 run_mode: RunMode::VerifyActive,
+                refinement_pass: self
+                    .last_calibrated_profile
+                    .as_ref()
+                    .map(|p| p.refinement_pass)
+                    .unwrap_or(1),
                 measurements,
                 vcgt_summary,
                 saved_paths: Vec::new(),
@@ -2661,13 +2746,24 @@ impl YutaniApp {
                     self.color_gamut,
                     self.eotf,
                     self.icc_trc_mode,
+                    RunMode::Calibrate,
                 ));
+                self.last_calibrated_profile = Some(CalibratedProfileState {
+                    base_measurements: measurements.clone(),
+                    vcgt_summary: vcgt_summary.clone(),
+                    display: self.display_target,
+                    gamut: self.color_gamut,
+                    eotf: self.eotf,
+                    trc_mode: self.icc_trc_mode,
+                    refinement_pass: 1,
+                });
                 let custom_save_path = saved_paths
                     .first()
                     .map(|p| default_icc_export_path(p))
                     .unwrap_or_else(|| String::from("~/Documents/yutani_calibrated.icc"));
                 self.phase = AppPhase::Report {
                     run_mode: RunMode::Calibrate,
+                    refinement_pass: 1,
                     measurements,
                     vcgt_summary,
                     saved_paths,
@@ -2714,6 +2810,10 @@ impl eframe::App for YutaniApp {
         let current_dark_avg = self.dark_patch_averaging;
         let current_frc_dither = self.ten_bit_frc_dither;
         let current_frame_parity = self.frame_counter;
+        let next_refine_pass = self
+            .last_calibrated_profile
+            .as_ref()
+            .map(|p| p.refinement_pass + 1);
 
         match &mut self.phase {
             AppPhase::BootSequence { started_at } => {
@@ -3187,7 +3287,20 @@ impl eframe::App for YutaniApp {
                                 "2. Wayland/CMS Check: {}",
                                 self.wayland_env_status
                             ));
-                            ui.add_space(16.0);
+                            if active_run_mode == RunMode::VerifyActive {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("VERIFICATION SUITE:");
+                                    for suite in [VerifySuite::Fast19, VerifySuite::Full35] {
+                                        let is_sel = self.verify_suite == suite;
+                                        if ui.selectable_label(is_sel, suite.button_label()).clicked()
+                                        {
+                                            self.verify_suite = suite;
+                                        }
+                                    }
+                                });
+                            }
+                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 if active_run_mode == RunMode::Calibrate
                                     && ui.button(" [ LIVE OSD WHITE & NITS METER (O) ] ").clicked()
@@ -3195,7 +3308,10 @@ impl eframe::App for YutaniApp {
                                     launch_osd = true;
                                 }
                                 let engage_lbl = if active_run_mode == RunMode::VerifyActive {
-                                    String::from(" [ RUN 19-PATCH POST-ICC VERIFICATION (SPACE) ] ")
+                                    format!(
+                                        " [ RUN {}-PATCH POST-ICC VERIFICATION (SPACE) ] ",
+                                        self.verify_suite.patch_count()
+                                    )
                                 } else {
                                     format!(
                                         " [ ENGAGE {} SEQUENCE (SPACE) ] ",
@@ -3234,7 +3350,7 @@ impl eframe::App for YutaniApp {
                         s.cancel_pending();
                     }
                     let patches = if active_run_mode == RunMode::VerifyActive {
-                        build_verification_patches()
+                        build_verification_patches(self.verify_suite)
                     } else {
                         build_calibration_patches(current_preset)
                     };
@@ -3619,6 +3735,7 @@ impl eframe::App for YutaniApp {
 
             AppPhase::Report {
                 run_mode,
+                refinement_pass,
                 measurements,
                 vcgt_summary,
                 saved_paths,
@@ -3627,17 +3744,23 @@ impl eframe::App for YutaniApp {
                 export_status,
             } => {
                 let report_run_mode = *run_mode;
+                let report_pass = *refinement_pass;
                 let mut back_to_dash = false;
                 let mut trigger_install = false;
                 let mut trigger_browse_save = false;
                 let mut trigger_save_custom = false;
                 let mut trigger_export_log = false;
                 let mut trigger_verify_active = false;
+                let mut trigger_refine = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         if report_run_mode == RunMode::VerifyActive {
                             ui.heading(format!(
                                 "YUTANI WAYLAND v{APP_VERSION} // POST-ICC CALIBRATION VERIFICATION REPORT"
+                            ));
+                        } else if report_pass > 1 {
+                            ui.heading(format!(
+                                "YUTANI WAYLAND v{APP_VERSION} // CALIBRATION TELEMETRY REPORT (PASS {report_pass} REFINED)"
                             ));
                         } else {
                             ui.heading(format!(
@@ -3754,7 +3877,11 @@ impl eframe::App for YutaniApp {
 
                         ui.add_space(8.0);
                         ui.separator();
-                        draw_vcgt_correction_graph(ui, vcgt_summary);
+                        draw_vcgt_correction_graph(
+                            ui,
+                            vcgt_summary,
+                            report_run_mode == RunMode::VerifyActive,
+                        );
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -3777,10 +3904,17 @@ impl eframe::App for YutaniApp {
                         } else {
                             0.0
                         };
-                        ui.label(format!(
-                            "GRAYSCALE EOTF TRACKING & 8-BIT VCGT LUT // UNCORRECTED MEAN ΔE00 = {:.2} (MAX {:.2}):",
-                            gray_de00_mean, gray_de00_max
-                        ));
+                        if report_run_mode == RunMode::VerifyActive {
+                            ui.label(format!(
+                                "GRAYSCALE EOTF TRACKING & RESIDUAL TRIM // POST-ICC VERIFIED MEAN ΔE00 = {:.2} (MAX {:.2}):",
+                                gray_de00_mean, gray_de00_max
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "GRAYSCALE EOTF TRACKING & 8-BIT VCGT LUT // UNCORRECTED MEAN ΔE00 = {:.2} (MAX {:.2}):",
+                                gray_de00_mean, gray_de00_max
+                            ));
+                        }
                         for (v, reading) in &measurements.grayscale {
                             let target_y = eotf_target_luminance(*v, lw, lb, current_eotf);
                             let (gx, gy, meas_y) = reading.to_xyy();
@@ -3878,6 +4012,15 @@ impl eframe::App for YutaniApp {
                         ui.separator();
                         if report_run_mode == RunMode::VerifyActive {
                             ui.label("POST-ICC VERIFICATION MODE (READ-ONLY — NO .ICC PROFILE OVERWRITTEN)");
+                            if let Some(next_p) = next_refine_pass {
+                                ui.label(format!(
+                                    "  CLOSED-LOOP REFINEMENT  : Click [ REFINE ICC PROFILE (PASS {next_p}) ] below to fold this measured residual into your active ICC profile."
+                                ));
+                            } else {
+                                ui.label(
+                                    "  CLOSED-LOOP REFINEMENT  : Run a Calibration first in this session to enable 1-click 2nd-Pass ICC refinement.",
+                                );
+                            }
                             if let Some(exp) = export_status.as_ref() {
                                 ui.monospace(format!("  EXPORT STATUS           : {exp}"));
                             }
@@ -3932,7 +4075,18 @@ impl eframe::App for YutaniApp {
 
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
-                            if report_run_mode == RunMode::Calibrate {
+                            if report_run_mode == RunMode::VerifyActive {
+                                if let Some(next_p) = next_refine_pass {
+                                    if ui
+                                        .button(format!(
+                                            " [ REFINE ICC PROFILE FROM VERIFICATION (PASS {next_p}) ] "
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_refine = true;
+                                    }
+                                }
+                            } else {
                                 if ui
                                     .button(" [ INSTALL TO ~/.local/share/icc & REGISTER WITH COLORD ] ")
                                     .clicked()
@@ -3986,6 +4140,7 @@ impl eframe::App for YutaniApp {
                                     current_gamut,
                                     current_eotf,
                                     current_trc_mode,
+                                    report_run_mode,
                                 )),
                                 &self.event_log,
                             );
@@ -4084,7 +4239,78 @@ impl eframe::App for YutaniApp {
                         }
                     }
                 }
-                if trigger_verify_active {
+                let mut refined_phase: Option<AppPhase> = None;
+                if trigger_refine {
+                    if let Some(base) = self.last_calibrated_profile.clone() {
+                        let next_pass = base.refinement_pass + 1;
+                        match refine_profile_from_verification(
+                            &base.base_measurements,
+                            &base.vcgt_summary,
+                            measurements,
+                            base.display,
+                            base.gamut,
+                            base.eotf,
+                            base.trc_mode,
+                            next_pass,
+                        ) {
+                            Ok((new_paths, refined_vcgt)) => {
+                                let msg = format!(
+                                    "PASS {next_pass} REFINED ICC SAVED ({} FILE(S)) — RE-APPLY IN KDE DISPLAY SETTINGS & RE-VERIFY",
+                                    new_paths.len()
+                                );
+                                self.status_log = msg.clone();
+                                let secs = self.started_at.elapsed().as_secs_f64();
+                                self.event_log.push(format!("[+{secs:07.2}s] {msg}"));
+                                self.last_calibrated_profile = Some(CalibratedProfileState {
+                                    base_measurements: base.base_measurements.clone(),
+                                    vcgt_summary: refined_vcgt.clone(),
+                                    display: base.display,
+                                    gamut: base.gamut,
+                                    eotf: base.eotf,
+                                    trc_mode: base.trc_mode,
+                                    refinement_pass: next_pass,
+                                });
+                                self.last_calibration = Some((
+                                    base.base_measurements.clone(),
+                                    refined_vcgt.clone(),
+                                    new_paths.clone(),
+                                    base.display,
+                                    base.gamut,
+                                    base.eotf,
+                                    base.trc_mode,
+                                    RunMode::Calibrate,
+                                ));
+                                let custom_path = new_paths
+                                    .first()
+                                    .map(|p| default_icc_export_path(p))
+                                    .unwrap_or_else(|| {
+                                        String::from("~/Documents/yutani_calibrated.icc")
+                                    });
+                                refined_phase = Some(AppPhase::Report {
+                                    run_mode: RunMode::Calibrate,
+                                    refinement_pass: next_pass,
+                                    measurements: base.base_measurements,
+                                    vcgt_summary: refined_vcgt,
+                                    saved_paths: new_paths,
+                                    install_status: Some(msg),
+                                    custom_save_path: custom_path,
+                                    export_status: None,
+                                });
+                            }
+                            Err(e) => {
+                                let msg = format!("CLOSED-LOOP REFINEMENT ERROR: {e:#}");
+                                self.status_log = msg.clone();
+                                let secs = self.started_at.elapsed().as_secs_f64();
+                                self.event_log.push(format!("[+{secs:07.2}s] {msg}"));
+                                *export_status = Some(msg);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(next_phase) = refined_phase {
+                    self.phase = next_phase;
+                } else if trigger_verify_active {
                     if let Some(s) = &mut self.session {
                         s.cancel_pending();
                     }

@@ -375,7 +375,9 @@ impl IccTrcMode {
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::KwinDirectSrgb => "sRGB Pass-Through TRC (IEC sRGB TRC + Full Target VCGT)",
+            Self::KwinDirectSrgb => {
+                "sRGB Pass-Through TRC (IEC sRGB TRC + KWin γ2.2 Pre-Comp VCGT)"
+            }
             Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC + Full Target VCGT)",
             Self::StrictTargetEotf => "Strict Target EOTF TRC (Compositor Adapts sRGB/2.2 -> Target Gamma)",
         }
@@ -400,22 +402,70 @@ pub struct VcgtSummary {
 }
 
 impl VcgtSummary {
+    /// Sample a single channel `c` (`0=R, 1=G, 2=B`) of the normalized (`0.0..=1.0`) VCGT curve.
+    pub fn sample_channel(&self, c: usize, v: f64) -> f64 {
+        let v = v.clamp(0.0, 1.0);
+        if c >= 3 {
+            return v;
+        }
+        let curve = &self.lut_curves[c];
+        if curve.is_empty() {
+            return v;
+        }
+        let idx_f = v * ((curve.len() - 1) as f64);
+        let i0 = (idx_f.floor() as usize).min(curve.len() - 1);
+        let i1 = (i0 + 1).min(curve.len() - 1);
+        let frac = idx_f - (i0 as f64);
+        curve[i0] + frac * (curve[i1] - curve[i0])
+    }
+
     /// Sample the normalized (`0.0..=1.0`) VCGT output `[R, G, B]` at input level `v` (`0.0..=1.0`).
     pub fn sample_rgb(&self, v: f64) -> [f64; 3] {
-        let v = v.clamp(0.0, 1.0);
-        let mut out = [v; 3];
-        for c in 0..3 {
-            let curve = &self.lut_curves[c];
-            if !curve.is_empty() {
-                let idx_f = v * ((curve.len() - 1) as f64);
-                let i0 = (idx_f.floor() as usize).min(curve.len() - 1);
-                let i1 = (i0 + 1).min(curve.len() - 1);
-                let frac = idx_f - (i0 as f64);
-                out[c] = curve[i0] + frac * (curve[i1] - curve[i0]);
-            }
-        }
-        out
+        [
+            self.sample_channel(0, v),
+            self.sample_channel(1, v),
+            self.sample_channel(2, v),
+        ]
     }
+}
+
+/// IEC 61966-2-1 sRGB electro-optical transfer function (`encoded -> linear`).
+fn srgb_eotf(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// IEC 61966-2-1 sRGB opto-electronic transfer function (`linear -> encoded`).
+fn srgb_oetf(lin: f64) -> f64 {
+    let l = lin.clamp(0.0, 1.0);
+    if l <= 0.0031308 {
+        12.92 * l
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Cubic Hermite smoothstep transition from `0.0` at `edge0` to `1.0` at `edge1`.
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-9)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Map a `vcgt` LUT index `x` (`0.0..=1.0`) back to the logical SDR input level `v` under
+/// KWin Plasma 6's `γ 2.2 -> sRGB rTRC` SDR compositor pipeline (`x = sRGB_oetf(v^2.2)`).
+///
+/// Smoothly blends from `0.0` at `x <= 6%` (preserving untouched near-black OLED shadow codes
+/// `0, 1, 2, 4, 8, 16` with zero lift) to `1.0` at `x >= 16%` (canceling the `+1.8%` upper-midtone
+/// overshoot and `-15%` lower-midtone dip measured in KWin Wayland).
+fn kwin_srgb_precomp_input(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let v_src = srgb_eotf(x).powf(1.0 / 2.2);
+    let w = smoothstep(0.06, 0.16, x);
+    (x + w * (v_src - x)).clamp(0.0, 1.0)
 }
 
 /// Invert a 3x3 matrix `m`. Returns `None` if singular.
@@ -654,6 +704,7 @@ pub fn sanitize_black_xyz(meas: &CalibrationMeasurements) -> (f64, f64, f64) {
 pub fn compute_vcgt_tables(
     meas: &CalibrationMeasurements,
     eotf: EotfConfig,
+    trc_mode: IccTrcMode,
 ) -> ([Vec<u16>; 3], VcgtSummary) {
     let valid_optical = meas.white.y > 1.0
         && (meas.red.y + meas.green.y + meas.blue.y) > 0.5
@@ -757,8 +808,8 @@ pub fn compute_vcgt_tables(
         let max_g = gains[0].max(gains[1]).max(gains[2]).max(1e-6);
         for c in 0..3 {
             let norm_g = gains[c] / max_g;
-            // Apply clean D65 whitepoint trim clamped to [0.85, 1.0]
-            gains[c] = (0.15 + 0.85 * norm_g).clamp(0.85, 1.0);
+            // Apply full undamped D65 whitepoint trim clamped to the safe [0.85, 1.0] ceiling
+            gains[c] = norm_g.clamp(0.85, 1.0);
         }
 
         // Build direct per-channel EOTF curves if separate R, G, B sub-ramps were measured,
@@ -800,8 +851,9 @@ pub fn compute_vcgt_tables(
             let lum_norm = ((reading.y - lb) / net_lw).clamp(0.0, 1.0);
             let rgb_lin = mat_vec_mul(m_inv, dxyz);
             // Smoothly taper per-channel chromaticity correction in dark shadows (<= 15%) where
-            // colorimeter blue/red counts are noise-limited, ramping to 65% weight at >= 35%.
-            let chroma_w = ((u - 0.15) / 0.20).clamp(0.0, 1.0) * 0.65;
+            // colorimeter blue/red counts are noise-limited, ramping to 90% weight at >= 35%
+            // where optical SNR is high (> 250 raw counts).
+            let chroma_w = ((u - 0.15) / 0.20).clamp(0.0, 1.0) * 0.90;
             // Gate single-channel R/G/B sub-ramp blending above 25% so dim 20% blue/red patches
             // (< 0.4 cd/m²) cannot drag down the shadow EOTF.
             let direct_w = ((u - 0.25) / 0.20).clamp(0.0, 1.0) * 0.20;
@@ -910,13 +962,18 @@ pub fn compute_vcgt_tables(
     ];
 
     for i in 0..1024 {
-        let v = i as f64 / 1023.0;
+        let x = i as f64 / 1023.0;
+        let v = if trc_mode == IccTrcMode::KwinDirectSrgb {
+            kwin_srgb_precomp_input(x)
+        } else {
+            x
+        };
         let target_lum = eotf_target_luminance(v, lw, lb, eotf);
         let target_norm = ((target_lum - lb) / net_lw).clamp(0.0, 1.0);
         // Smoothstep near-black taper below 6% for zero-black OLEDs so extrapolated shadow-toe
         // boosts do not lift codes 1..4 into visible near-black glow.
-        let toe_blend = if lb < 0.005 && v < 0.06 {
-            let t = (v / 0.06).clamp(0.0, 1.0);
+        let toe_blend = if lb < 0.005 && x < 0.06 {
+            let t = (x / 0.06).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         } else {
             1.0
@@ -927,8 +984,8 @@ pub fn compute_vcgt_tables(
             let desired_y = (target_norm * d65_gains[c]).clamp(0.0, 1.0);
             // Invert the panel's measured response M_c(u) = desired_y -> drive signal u*
             let mut drive_u = invert_measured_curve(&clean_curves[c], desired_y);
-            if toe_blend < 1.0 && drive_u > v {
-                drive_u = v + toe_blend * (drive_u - v);
+            if toe_blend < 1.0 && drive_u > x {
+                drive_u = x + toe_blend * (drive_u - x);
             }
             if let Some(&prev) = lut_curves[c].last() {
                 drive_u = drive_u.max(prev);
@@ -1153,17 +1210,26 @@ fn attach_metadata_and_vcgt(
     gamut: ColorGamut,
     eotf: EotfConfig,
     vcgt_tables: &[Vec<u16>; 3],
+    refinement_pass: u32,
 ) {
     let mut desc = MLU::new(1);
-    desc.set_text(
-        &format!(
+    let desc_text = if refinement_pass > 1 {
+        format!(
+            "Yutani {} [{}] - {} (Pass {})",
+            display.full_name(),
+            gamut.short_code(),
+            eotf.display_label(),
+            refinement_pass
+        )
+    } else {
+        format!(
             "Yutani {} [{}] - {}",
             display.full_name(),
             gamut.short_code(),
             eotf.display_label()
-        ),
-        Locale::none(),
-    );
+        )
+    };
+    desc.set_text(&desc_text, Locale::none());
     profile.write_tag(TagSignature::ProfileDescriptionTag, Tag::MLU(&desc));
 
     let mut copy = MLU::new(1);
@@ -1238,6 +1304,7 @@ pub fn generate_bt1886_profile_with_eotf(
         gamut,
         eotf,
         &[ident.clone(), ident.clone(), ident],
+        1,
     );
 
     let filename = eotf.filename_for(display, gamut);
@@ -1247,23 +1314,22 @@ pub fn generate_bt1886_profile_with_eotf(
     println!("Saved {filename}");
 }
 
-/// Generate a calibrated ICC profile from real Spyder sensor measurements, display target,
-/// color gamut space, chosen EOTF, and KWin/Wayland TRC mode, computing the inverted 3-channel
-/// `vcgt` LUTs and saving to both the working directory and `~/.local/share/icc/`.
-pub fn generate_profile_from_measurements(
+/// Internal helper to construct and save a calibrated ICC profile using validated uncalibrated
+/// panel measurements (`meas`) for `rXYZ / gXYZ / bXYZ` and a supplied 3x1024 `vcgt` LUT.
+#[allow(clippy::too_many_arguments)]
+fn build_and_save_calibrated_profile(
     meas: &CalibrationMeasurements,
     display: DisplayTarget,
     gamut: ColorGamut,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
-) -> Result<(Vec<PathBuf>, VcgtSummary)> {
+    vcgt_tables: &[Vec<u16>; 3],
+    vcgt_summary: &VcgtSummary,
+    refinement_pass: u32,
+) -> Result<Vec<PathBuf>> {
     // If white luminance is near-zero (e.g. cap was left on during a dry run),
     // fall back to sensible display defaults so profile creation still succeeds.
     let valid_optical = meas.white.y > 1.0 && (meas.red.y + meas.green.y + meas.blue.y) > 0.5;
-
-    // Compute real measured-curve PCHIP inversion & D65 grey-balance VCGT tables first
-    // so the ICC profile's whitepoint and primary luminance weights describe the post-VCGT state.
-    let (vcgt_tables, vcgt_summary) = compute_vcgt_tables(meas, eotf);
 
     let (_, safe_lb, _) = sanitize_black_xyz(meas);
     let (white_lum, black_lum) = if valid_optical {
@@ -1340,7 +1406,14 @@ pub fn generate_profile_from_measurements(
     let mut profile = Profile::new_rgb(&white_xyy, &primaries, &curves)
         .context("failed to construct lcms2 RGB profile")?;
 
-    attach_metadata_and_vcgt(&mut profile, display, gamut, eotf, &vcgt_tables);
+    attach_metadata_and_vcgt(
+        &mut profile,
+        display,
+        gamut,
+        eotf,
+        vcgt_tables,
+        refinement_pass,
+    );
 
     let mut saved_paths = Vec::new();
     let filename = eotf.filename_for(display, gamut);
@@ -1361,6 +1434,147 @@ pub fn generate_profile_from_measurements(
         }
     }
 
+    Ok(saved_paths)
+}
+
+/// Generate a calibrated ICC profile from real Spyder sensor measurements, display target,
+/// color gamut space, chosen EOTF, and KWin/Wayland TRC mode, computing the inverted 3-channel
+/// `vcgt` LUTs and saving to both the working directory and `~/.local/share/icc/`.
+pub fn generate_profile_from_measurements(
+    meas: &CalibrationMeasurements,
+    display: DisplayTarget,
+    gamut: ColorGamut,
+    eotf: EotfConfig,
+    trc_mode: IccTrcMode,
+) -> Result<(Vec<PathBuf>, VcgtSummary)> {
+    // Compute real measured-curve PCHIP inversion & D65 grey-balance VCGT tables first
+    // so the ICC profile's whitepoint and primary luminance weights describe the post-VCGT state.
+    let (vcgt_tables, vcgt_summary) = compute_vcgt_tables(meas, eotf, trc_mode);
+    let saved_paths = build_and_save_calibrated_profile(
+        meas,
+        display,
+        gamut,
+        eotf,
+        trc_mode,
+        &vcgt_tables,
+        &vcgt_summary,
+        1,
+    )?;
     Ok((saved_paths, vcgt_summary))
+}
+
+/// Closed-loop 2nd-pass refinement: compose the measured post-ICC residual trim from
+/// `verify_meas` onto the active `base_vcgt` LUT while preserving the original uncalibrated
+/// panel primaries (`base_meas`) in `rXYZ / gXYZ / bXYZ` and guarding near-black OLED shadows.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_profile_from_verification(
+    base_meas: &CalibrationMeasurements,
+    base_vcgt: &VcgtSummary,
+    verify_meas: &CalibrationMeasurements,
+    display: DisplayTarget,
+    gamut: ColorGamut,
+    eotf: EotfConfig,
+    trc_mode: IccTrcMode,
+    refinement_pass: u32,
+) -> Result<(Vec<PathBuf>, VcgtSummary)> {
+    // Solve the uncompensated residual error curve directly from the post-ICC verification sweep
+    let (_, residual) = compute_vcgt_tables(verify_meas, eotf, IccTrcMode::KwinDirectVcgt);
+    let (_, safe_lb, _) = sanitize_black_xyz(base_meas);
+
+    let mut vcgt_tables: [Vec<u16>; 3] = [
+        Vec::with_capacity(1024),
+        Vec::with_capacity(1024),
+        Vec::with_capacity(1024),
+    ];
+    let mut lut_curves: [Vec<f64>; 3] = [
+        Vec::with_capacity(1024),
+        Vec::with_capacity(1024),
+        Vec::with_capacity(1024),
+    ];
+
+    // Closed-loop damping (0.85) prevents overshoot from ±1-count sensor noise while safety-clamping
+    // each pass to ±4% max trim and gating out <6% near-black OLED codes.
+    const LOOP_GAIN: f64 = 0.85;
+    const MAX_TRIM: f64 = 0.04;
+
+    for i in 0..1024 {
+        let x = i as f64 / 1023.0;
+        let shadow_gate = if safe_lb < 0.005 {
+            smoothstep(0.06, 0.14, x)
+        } else {
+            smoothstep(0.02, 0.08, x)
+        };
+
+        let (v_eval, w_srgb, v_src) = if trc_mode == IccTrcMode::KwinDirectSrgb {
+            let v_s = srgb_eotf(x).powf(1.0 / 2.2);
+            let w = smoothstep(0.06, 0.16, x);
+            let v_eff = (x + w * (v_s - x)).clamp(0.0, 1.0);
+            (v_eff, w, v_s)
+        } else {
+            (x, 0.0, x)
+        };
+
+        let res_rgb = residual.sample_rgb(v_eval);
+
+        for c in 0..3 {
+            let delta = ((res_rgb[c] - v_eval) * LOOP_GAIN).clamp(-MAX_TRIM, MAX_TRIM) * shadow_gate;
+            let x_adj = if w_srgb > 0.0 {
+                let dx_srgb = srgb_oetf((v_src + delta).clamp(0.0, 1.0).powf(2.2)) - x;
+                (x + (1.0 - w_srgb) * delta + w_srgb * dx_srgb).clamp(0.0, 1.0)
+            } else {
+                (x + delta).clamp(0.0, 1.0)
+            };
+
+            let mut out_val = if i == 0 {
+                0.0
+            } else {
+                base_vcgt.sample_channel(c, x_adj)
+            };
+            if let Some(&prev) = lut_curves[c].last() {
+                out_val = out_val.max(prev);
+            }
+            let clamped = out_val.clamp(0.0, 1.0);
+            vcgt_tables[c].push((clamped * 65535.0).round() as u16);
+            lut_curves[c].push(clamped);
+        }
+    }
+
+    let mid_idx = 512;
+    let midtone_50_vcgt = [
+        vcgt_tables[0][mid_idx] as f64 / 65535.0,
+        vcgt_tables[1][mid_idx] as f64 / 65535.0,
+        vcgt_tables[2][mid_idx] as f64 / 65535.0,
+    ];
+    let mut new_gains = [1.0f64; 3];
+    for c in 0..3 {
+        let res_g = 1.0 + LOOP_GAIN * (residual.d65_rgb_gains[c] - 1.0);
+        new_gains[c] = (base_vcgt.d65_rgb_gains[c] * res_g).clamp(0.80, 1.0);
+    }
+    let max_g = new_gains[0].max(new_gains[1]).max(new_gains[2]).max(1e-6);
+    for g in &mut new_gains {
+        *g = (*g / max_g).clamp(0.80, 1.0);
+    }
+
+    let refined_summary = VcgtSummary {
+        d65_rgb_gains: new_gains,
+        midtone_50_vcgt,
+        lut_curves,
+        measured_midtone_gamma: base_vcgt.measured_midtone_gamma,
+        used_measured_inversion: true,
+        used_rgb_subramps: base_vcgt.used_rgb_subramps,
+    };
+
+    let saved_paths = build_and_save_calibrated_profile(
+        base_meas,
+        display,
+        gamut,
+        eotf,
+        trc_mode,
+        &vcgt_tables,
+        &refined_summary,
+        refinement_pass.max(2),
+    )?;
+
+    Ok((saved_paths, refined_summary))
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# YUTANI WAYLAND DISPLAY PROFILER v1.0.2 — NOBARA / FEDORA LINUX INSTALLER
+# YUTANI WAYLAND DISPLAY PROFILER v1.0.3 — NOBARA / FEDORA LINUX INSTALLER
 # ==============================================================================
 # Builds and installs the Yutani binary, multi-size CRT Amber icons, KDE Plasma /
 # Wayland .desktop launcher, Desktop shortcut, and Datacolor Spyder USB udev rules.
@@ -25,7 +25,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ID="yutani.calibration"
 BIN_NAME="yutani"
-VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' "${SCRIPT_DIR}/Cargo.toml" 2>/dev/null || echo "1.0.2")"
+VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' "${SCRIPT_DIR}/Cargo.toml" 2>/dev/null || echo "1.0.3")"
 
 UPDATE_MODE=0
 SYSTEM_INSTALL=1
