@@ -794,40 +794,81 @@ fn draw_frc_dithered_patch(
     true
 }
 
+/// Strip ANSI terminal escape sequences (CSI color codes) from command output.
+fn strip_ansi_escapes(raw_text: &str) -> String {
+    let mut clean = String::with_capacity(raw_text.len());
+    let mut chars = raw_text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            clean.push(ch);
+        }
+    }
+    clean
+}
+
+/// Query `kscreen-doctor -o` on KDE Plasma Wayland to detect whether any display output currently
+/// has an active ICC profile loaded.
+///
+/// Returns:
+/// - `Some(Some(path))` if `kscreen-doctor` succeeded and an active ICC profile is loaded.
+/// - `Some(None)` if `kscreen-doctor` succeeded and all outputs report `ICC profile: none`.
+/// - `None` if `kscreen-doctor` is unavailable (non-KDE compositor).
+fn probe_kwin_active_icc() -> Option<Option<String>> {
+    let output = std::process::Command::new("kscreen-doctor")
+        .arg("-o")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let clean = strip_ansi_escapes(&String::from_utf8_lossy(&output.stdout));
+    for line in clean.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find("icc profile:") {
+            let value = line[idx + "icc profile:".len()..].trim();
+            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+                return Some(Some(value.to_string()));
+            }
+        }
+    }
+    Some(None)
+}
+
 /// Probe the active Wayland / KWin / `colord` display color management state.
 ///
 /// Checks `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, and queries `kscreen-doctor -o` or `colormgr`
-/// if available on the host to warn when an existing ICC profile is active during calibration.
-fn probe_wayland_color_environment() -> String {
+/// if available on the host to warn when an existing ICC profile is active during calibration
+/// or missing during post-ICC verification.
+fn probe_wayland_color_environment() -> (String, Option<Option<String>>) {
     let wayland_disp = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| String::from("unset"));
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| String::from("unknown"));
     let session_type =
         std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| String::from("unknown"));
 
     // 1. Check KWin / KDE Plasma outputs via `kscreen-doctor -o` if installed
-    if let Ok(output) = std::process::Command::new("kscreen-doctor")
-        .arg("-o")
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut icc_active = false;
-            for line in stdout.lines() {
-                let lower = line.to_ascii_lowercase();
-                if lower.contains("icc profile:") && !lower.contains("none") {
-                    icc_active = true;
-                    break;
-                }
-            }
-            let icc_note = if icc_active {
-                "WARNING: Active KWin ICC profile detected! Set Color Profile to 'None' before measuring."
-            } else {
-                "KWin ICC Bypass Verified (No active ICC profile reported by kscreen-doctor)."
-            };
-            return format!(
-                "WAYLAND [{wayland_disp}] // DESKTOP [{desktop}] // {icc_note}"
-            );
-        }
+    let kwin_icc = probe_kwin_active_icc();
+    if let Some(ref active_opt) = kwin_icc {
+        let icc_note = match active_opt {
+            Some(path) => format!(
+                "WARNING: Active KWin ICC profile detected ({path})! Set Color Profile to 'None' before calibrating."
+            ),
+            None => String::from(
+                "KWin ICC Bypass Verified (No active ICC profile reported by kscreen-doctor).",
+            ),
+        };
+        return (
+            format!("WAYLAND [{wayland_disp}] // DESKTOP [{desktop}] // {icc_note}"),
+            kwin_icc,
+        );
     }
 
     // 2. Check colord display devices via `colormgr` if installed
@@ -839,14 +880,20 @@ fn probe_wayland_color_environment() -> String {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let dev_count = stdout.lines().filter(|l| l.contains("Object Path:")).count();
-            return format!(
-                "WAYLAND [{wayland_disp}] // SESSION [{session_type}/{desktop}] // colord active ({dev_count} display device(s))"
+            return (
+                format!(
+                    "WAYLAND [{wayland_disp}] // SESSION [{session_type}/{desktop}] // colord active ({dev_count} display device(s))"
+                ),
+                None,
             );
         }
     }
 
-    format!(
-        "WAYLAND [{wayland_disp}] // SESSION [{session_type}/{desktop}] // Ensure compositor ICC profile is set to 'None' before calibration"
+    (
+        format!(
+            "WAYLAND [{wayland_disp}] // SESSION [{session_type}/{desktop}] // Ensure compositor ICC profile is set to 'None' before calibration"
+        ),
+        None,
     )
 }
 
@@ -1434,23 +1481,7 @@ fn build_complete_debug_log(
     {
         Ok(kout) => {
             // Strip ANSI escape sequences for clean plain-text logs
-            let raw_text = String::from_utf8_lossy(&kout.stdout);
-            let mut clean = String::with_capacity(raw_text.len());
-            let mut chars = raw_text.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '\x1b' {
-                    if chars.peek() == Some(&'[') {
-                        let _ = chars.next();
-                        for c2 in chars.by_ref() {
-                            if c2.is_ascii_alphabetic() {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    clean.push(ch);
-                }
-            }
+            let clean = strip_ansi_escapes(&String::from_utf8_lossy(&kout.stdout));
             let _ = writeln!(out, "{}", clean.trim());
         }
         Err(e) => {
@@ -2435,6 +2466,10 @@ enum AppPhase {
     Report {
         run_mode: RunMode,
         refinement_pass: u32,
+        /// Snapshot of `probe_kwin_active_icc()` taken during a `VerifyActive` sweep:
+        /// `Some(Some(path))` = ICC active, `Some(None)` = `ICC profile: none` (blocks Pass 2 refine),
+        /// `None` = non-KDE compositor.
+        verified_kwin_icc: Option<Option<String>>,
         measurements: CalibrationMeasurements,
         vcgt_summary: VcgtSummary,
         saved_paths: Vec<PathBuf>,
@@ -2464,6 +2499,7 @@ struct YutaniApp {
     event_log: Vec<String>,
     status_log: String,
     wayland_env_status: String,
+    kwin_active_icc: Option<Option<String>>,
     last_single_read: Option<XyzReading>,
     last_calibration: Option<(
         CalibrationMeasurements,
@@ -2496,7 +2532,7 @@ impl YutaniApp {
     fn new() -> Self {
         let default_display = DisplayTarget::default();
         let now = Instant::now();
-        let wayland_env = probe_wayland_color_environment();
+        let (wayland_env, kwin_active_icc) = probe_wayland_color_environment();
         let mut app = Self {
             session: None,
             started_at: now,
@@ -2506,6 +2542,7 @@ impl YutaniApp {
             ],
             status_log: String::from("SYSTEM READY. INITIALISING INSTRUMENT LINK..."),
             wayland_env_status: wayland_env,
+            kwin_active_icc,
             last_single_read: None,
             last_calibration: None,
             last_calibrated_profile: None,
@@ -2531,6 +2568,12 @@ impl YutaniApp {
     fn push_log(&mut self, msg: impl Into<String>) {
         let secs = self.started_at.elapsed().as_secs_f64();
         self.event_log.push(format!("[+{secs:07.2}s] {}", msg.into()));
+    }
+
+    fn refresh_wayland_env(&mut self) {
+        let (status, kwin_icc) = probe_wayland_color_environment();
+        self.wayland_env_status = status;
+        self.kwin_active_icc = kwin_icc;
     }
 
     fn export_complete_debug_log(
@@ -2681,6 +2724,8 @@ impl YutaniApp {
         };
 
         if run_mode == RunMode::VerifyActive {
+            self.refresh_wayland_env();
+            let verified_kwin_icc = self.kwin_active_icc.clone();
             // Solve uncompensated residual directly against target EOTF (since KWin + ICC are active)
             let (_, vcgt_summary) =
                 compute_vcgt_tables(&measurements, self.eotf, IccTrcMode::KwinDirectVcgt);
@@ -2689,6 +2734,11 @@ impl YutaniApp {
                 vcgt_summary.measured_midtone_gamma, measurements.white.y, measurements.black.y
             );
             self.push_log(self.status_log.clone());
+            if matches!(verified_kwin_icc, Some(None)) {
+                self.push_log(
+                    "WARNING: Post-ICC Verification ran with KWin 'ICC profile: none' — Pass 2 refinement blocked to prevent double-correction.",
+                );
+            }
             self.last_calibration = Some((
                 measurements.clone(),
                 vcgt_summary.clone(),
@@ -2706,6 +2756,7 @@ impl YutaniApp {
                     .as_ref()
                     .map(|p| p.refinement_pass)
                     .unwrap_or(1),
+                verified_kwin_icc,
                 measurements,
                 vcgt_summary,
                 saved_paths: Vec::new(),
@@ -2764,6 +2815,7 @@ impl YutaniApp {
                 self.phase = AppPhase::Report {
                     run_mode: RunMode::Calibrate,
                     refinement_pass: 1,
+                    verified_kwin_icc: None,
                     measurements,
                     vcgt_summary,
                     saved_paths,
@@ -3061,7 +3113,7 @@ impl eframe::App for YutaniApp {
                             self.connect_sensor();
                         }
                         if ui.button(" [ PROBE WAYLAND / COLORD ] ").clicked() {
-                            self.wayland_env_status = probe_wayland_color_environment();
+                            self.refresh_wayland_env();
                             self.push_log(format!("Wayland/CMS Probe: {}", self.wayland_env_status));
                         }
                         if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
@@ -3110,7 +3162,7 @@ impl eframe::App for YutaniApp {
                                 if let Some(s) = &mut self.session {
                                     s.cancel_pending();
                                 }
-                                self.wayland_env_status = probe_wayland_color_environment();
+                                self.refresh_wayland_env();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                                 self.phase = AppPhase::OsdAlignment {
                                     last_poll: Instant::now() - OSD_POLL_INTERVAL,
@@ -3124,7 +3176,7 @@ impl eframe::App for YutaniApp {
                                 if let Some(s) = &mut self.session {
                                     s.cancel_pending();
                                 }
-                                self.wayland_env_status = probe_wayland_color_environment();
+                                self.refresh_wayland_env();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                                 self.phase = AppPhase::PlacementReticle {
                                     run_mode: RunMode::Calibrate,
@@ -3135,7 +3187,7 @@ impl eframe::App for YutaniApp {
                                 if let Some(s) = &mut self.session {
                                     s.cancel_pending();
                                 }
-                                self.wayland_env_status = probe_wayland_color_environment();
+                                self.refresh_wayland_env();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                                 self.phase = AppPhase::PlacementReticle {
                                     run_mode: RunMode::VerifyActive,
@@ -3229,6 +3281,7 @@ impl eframe::App for YutaniApp {
                 let open_osd = ctx.input(|i| i.key_pressed(egui::Key::O));
                 let mut begin_sequence = start_now;
                 let mut launch_osd = open_osd;
+                let mut recheck_kwin = false;
                 let mut cancel = false;
 
                 egui::CentralPanel::default()
@@ -3283,11 +3336,33 @@ impl eframe::App for YutaniApp {
                                     current_display.full_name()
                                 ));
                             }
-                            ui.label(format!(
-                                "2. Wayland/CMS Check: {}",
-                                self.wayland_env_status
-                            ));
                             if active_run_mode == RunMode::VerifyActive {
+                                match &self.kwin_active_icc {
+                                    Some(Some(path)) => {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(90, 235, 190),
+                                            format!(
+                                                "2. KWin Active ICC Verified: {path} (READY FOR POST-ICC VERIFICATION)"
+                                            ),
+                                        );
+                                    }
+                                    Some(None) => {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 85, 70),
+                                            "2. ⚠ WARNING: NO ACTIVE KWIN ICC PROFILE DETECTED (ICC profile: none)!",
+                                        );
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 130, 80),
+                                            "   Apply your .icc in KDE Display Settings -> Click APPLY -> Click [ RE-CHECK KWIN ICC ] below (Pass 2 refinement is blocked without an active ICC).",
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(format!(
+                                            "2. Wayland/CMS Check: {}",
+                                            self.wayland_env_status
+                                        ));
+                                    }
+                                }
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     ui.label("VERIFICATION SUITE:");
@@ -3298,7 +3373,15 @@ impl eframe::App for YutaniApp {
                                             self.verify_suite = suite;
                                         }
                                     }
+                                    if ui.button(" [ RE-CHECK KWIN ICC ] ").clicked() {
+                                        recheck_kwin = true;
+                                    }
                                 });
+                            } else {
+                                ui.label(format!(
+                                    "2. Wayland/CMS Check: {}",
+                                    self.wayland_env_status
+                                ));
                             }
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
@@ -3328,7 +3411,12 @@ impl eframe::App for YutaniApp {
                         });
                     });
 
-                if cancel {
+                if recheck_kwin {
+                    let (status, kwin_icc) = probe_wayland_color_environment();
+                    self.wayland_env_status = status;
+                    self.kwin_active_icc = kwin_icc;
+                    ctx.request_repaint();
+                } else if cancel {
                     if let Some(s) = &mut self.session {
                         s.cancel_pending();
                     }
@@ -3736,6 +3824,7 @@ impl eframe::App for YutaniApp {
             AppPhase::Report {
                 run_mode,
                 refinement_pass,
+                verified_kwin_icc,
                 measurements,
                 vcgt_summary,
                 saved_paths,
@@ -3745,6 +3834,7 @@ impl eframe::App for YutaniApp {
             } => {
                 let report_run_mode = *run_mode;
                 let report_pass = *refinement_pass;
+                let kwin_icc_missing_during_verify = matches!(verified_kwin_icc, Some(None));
                 let mut back_to_dash = false;
                 let mut trigger_install = false;
                 let mut trigger_browse_save = false;
@@ -4012,9 +4102,24 @@ impl eframe::App for YutaniApp {
                         ui.separator();
                         if report_run_mode == RunMode::VerifyActive {
                             ui.label("POST-ICC VERIFICATION MODE (READ-ONLY — NO .ICC PROFILE OVERWRITTEN)");
-                            if let Some(next_p) = next_refine_pass {
+                            if kwin_icc_missing_during_verify {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 85, 70),
+                                    "  CLOSED-LOOP REFINEMENT  : BLOCKED — KWin reported 'ICC profile: none' during this sweep!",
+                                );
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 135, 80),
+                                    "                            Apply your Pass 1 .icc in KDE Display Settings (click Apply!) and re-verify first to prevent double-correction.",
+                                );
+                            } else if let Some(next_p) = next_refine_pass {
+                                if let Some(Some(path)) = verified_kwin_icc {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(90, 235, 190),
+                                        format!("  VERIFIED ACTIVE ICC     : {path}"),
+                                    );
+                                }
                                 ui.label(format!(
-                                    "  CLOSED-LOOP REFINEMENT  : Click [ REFINE ICC PROFILE (PASS {next_p}) ] below to fold this measured residual into your active ICC profile."
+                                    "  CLOSED-LOOP REFINEMENT  : Click [ REFINE ICC PROFILE (PASS {next_p}) ] below to fold this measured residual into a new _Pass{next_p}.icc file."
                                 ));
                             } else {
                                 ui.label(
@@ -4076,14 +4181,16 @@ impl eframe::App for YutaniApp {
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             if report_run_mode == RunMode::VerifyActive {
-                                if let Some(next_p) = next_refine_pass {
-                                    if ui
-                                        .button(format!(
-                                            " [ REFINE ICC PROFILE FROM VERIFICATION (PASS {next_p}) ] "
-                                        ))
-                                        .clicked()
-                                    {
-                                        trigger_refine = true;
+                                if !kwin_icc_missing_during_verify {
+                                    if let Some(next_p) = next_refine_pass {
+                                        if ui
+                                            .button(format!(
+                                                " [ REFINE ICC PROFILE FROM VERIFICATION (PASS {next_p}) ] "
+                                            ))
+                                            .clicked()
+                                        {
+                                            trigger_refine = true;
+                                        }
                                     }
                                 }
                             } else {
@@ -4289,6 +4396,7 @@ impl eframe::App for YutaniApp {
                                 refined_phase = Some(AppPhase::Report {
                                     run_mode: RunMode::Calibrate,
                                     refinement_pass: next_pass,
+                                    verified_kwin_icc: None,
                                     measurements: base.base_measurements,
                                     vcgt_summary: refined_vcgt,
                                     saved_paths: new_paths,
@@ -4314,7 +4422,9 @@ impl eframe::App for YutaniApp {
                     if let Some(s) = &mut self.session {
                         s.cancel_pending();
                     }
-                    self.wayland_env_status = probe_wayland_color_environment();
+                    let (status, kwin_icc) = probe_wayland_color_environment();
+                    self.wayland_env_status = status;
+                    self.kwin_active_icc = kwin_icc;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                     self.phase = AppPhase::PlacementReticle {
                         run_mode: RunMode::VerifyActive,

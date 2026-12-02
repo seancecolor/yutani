@@ -1416,7 +1416,16 @@ fn build_and_save_calibrated_profile(
     );
 
     let mut saved_paths = Vec::new();
-    let filename = eotf.filename_for(display, gamut);
+    let base_filename = eotf.filename_for(display, gamut);
+    let filename = if refinement_pass > 1 {
+        if let Some(stem) = base_filename.strip_suffix(".icc") {
+            format!("{stem}_Pass{refinement_pass}.icc")
+        } else {
+            format!("{base_filename}_Pass{refinement_pass}.icc")
+        }
+    } else {
+        base_filename
+    };
 
     let local_path = PathBuf::from(&filename);
     profile
