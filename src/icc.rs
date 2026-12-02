@@ -337,6 +337,43 @@ fn build_eotf_lut(white_lum: f64, black_lum: f64, eotf: EotfConfig) -> Vec<u16> 
     curve_data
 }
 
+/// Controls how the ICC profile's `rTRC / gTRC / bTRC` tags interact with KWin Wayland's
+/// SDR desktop compositor pipeline (`γ = 2.2` desktop surfaces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IccTrcMode {
+    /// Writes exact parametric `γ = 2.20` (`ToneCurve::new(2.2)`) into `rTRC / gTRC / bTRC`
+    /// while the 3x1024 `vcgt` LUT calibrates the physical panel to your chosen Target EOTF
+    /// (e.g. BT.1886 γ 2.40 or Pure γ 2.20). Prevents KWin Wayland from applying an extra
+    /// `v^(2.2 / 2.4)` desktop shadow lift (matching Windows Spyder `.icm` desktop contrast).
+    #[default]
+    KwinDirectVcgt,
+    /// Writes the chosen Target EOTF into `rTRC / gTRC / bTRC` (parametric gamma for pure-power
+    /// and zero-black OLED BT.1886; 1024-entry table for lifted-black BT.1886 or sRGB).
+    /// KWin will adapt sRGB/2.2 desktop windows onto a γ 2.40 reference display.
+    StrictTargetEotf,
+}
+
+impl IccTrcMode {
+    pub const ALL: [IccTrcMode; 2] = [
+        IccTrcMode::KwinDirectVcgt,
+        IccTrcMode::StrictTargetEotf,
+    ];
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::KwinDirectVcgt => " [ KWIN DIRECT VCGT (γ 2.2 TRC // NO DESKTOP LIFT) ] ",
+            Self::StrictTargetEotf => " [ STRICT TARGET EOTF TRC (COMPOSITOR ADAPTATION) ] ",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC Pass-Through + Full Target VCGT)",
+            Self::StrictTargetEotf => "Strict Target EOTF TRC (Compositor Adapts sRGB/2.2 Desktop -> Target Gamma)",
+        }
+    }
+}
+
 /// Summary of the computed 1D VCGT calibration LUT for display in the telemetry report.
 #[derive(Clone, Debug)]
 pub struct VcgtSummary {
@@ -346,6 +383,8 @@ pub struct VcgtSummary {
     pub midtone_50_vcgt: [f64; 3],
     /// Full 1024-entry normalized (`0.0..=1.0`) VCGT output curves for `[R, G, B]`.
     pub lut_curves: [Vec<f64>; 3],
+    /// Average measured native panel gamma across midtones (`20%..70%`).
+    pub measured_midtone_gamma: f64,
     /// Whether real optical measurements were used to invert the panel's native response.
     pub used_measured_inversion: bool,
     /// Whether separate R, G, B sub-ramp measurements were blended into the per-channel EOTF solver.
@@ -627,6 +666,7 @@ pub fn compute_vcgt_tables(
                 d65_rgb_gains: [1.0, 1.0, 1.0],
                 midtone_50_vcgt: [0.5, 0.5, 0.5],
                 lut_curves: [ident_f.clone(), ident_f.clone(), ident_f],
+                measured_midtone_gamma: eotf.gamma_value(),
                 used_measured_inversion: false,
                 used_rgb_subramps: false,
             },
@@ -658,9 +698,27 @@ pub fn compute_vcgt_tables(
     let lb = by.clamp(0.0, lw * 0.02);
     let net_lw = (lw - lb).max(1e-6);
     // Minimum reliable black-subtracted luminance (cd/m²) above the SpyderX2 ADC dark floor.
-    // On OLEDs, 2%–4% patches often quantize to 0 counts; skipping sub-floor knots and fitting
-    // a smooth power-law shadow toe prevents washed-out near-black shadow lift.
-    let dark_snr_floor = 0.12f64;
+    // Below ~0.40 cd/m² (~17 raw counts), dark-patch quantization & noise skew the shadow toe.
+    let dark_snr_floor = 0.40_f64.max(lw * 0.003);
+
+    // Estimate the panel's stable native midtone gamma across 20%..70%
+    let mut mid_g_sum = 0.0f64;
+    let mut mid_g_cnt = 0usize;
+    for &(u, ref reading) in &meas.grayscale {
+        if (0.20..=0.70).contains(&u) && (reading.y - lb) >= dark_snr_floor {
+            let yn = ((reading.y - lb) / net_lw).clamp(1e-5, 0.999);
+            let g_i = yn.ln() / u.ln();
+            if (1.2..=3.6).contains(&g_i) {
+                mid_g_sum += g_i;
+                mid_g_cnt += 1;
+            }
+        }
+    }
+    let measured_midtone_gamma = if mid_g_cnt > 0 {
+        mid_g_sum / (mid_g_cnt as f64)
+    } else {
+        eotf.gamma_value()
+    };
 
     let has_rgb_subramps = meas.primary_ramps.iter().all(|r| r.len() >= 2);
 
@@ -691,9 +749,8 @@ pub fn compute_vcgt_tables(
         let max_g = gains[0].max(gains[1]).max(gains[2]).max(1e-6);
         for c in 0..3 {
             let norm_g = gains[c] / max_g;
-            // Apply damped whitepoint trim and clamp to [0.85, 1.0] so the 1D VCGT LUT
-            // refines D65 gray balance without introducing an aggressive primary cast.
-            gains[c] = (0.35 + 0.65 * norm_g).clamp(0.85, 1.0);
+            // Apply clean D65 whitepoint trim clamped to [0.85, 1.0]
+            gains[c] = (0.15 + 0.85 * norm_g).clamp(0.85, 1.0);
         }
 
         // Build direct per-channel EOTF curves if separate R, G, B sub-ramps were measured,
@@ -724,7 +781,7 @@ pub fn compute_vcgt_tables(
         // Extract per-channel optical output across the measured grayscale ramp
         let mut curves: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for &(u, ref reading) in &meas.grayscale {
-            if u > 0.001 && u <= 0.12 && (reading.y - lb) < dark_snr_floor {
+            if u > 0.001 && u <= 0.14 && (reading.y - lb) < dark_snr_floor {
                 continue;
             }
             let dxyz = [
@@ -734,18 +791,23 @@ pub fn compute_vcgt_tables(
             ];
             let lum_norm = ((reading.y - lb) / net_lw).clamp(0.0, 1.0);
             let rgb_lin = mat_vec_mul(m_inv, dxyz);
+            // Smoothly taper per-channel chromaticity correction in dark shadows (<= 15%) where
+            // colorimeter blue/red counts are noise-limited, ramping to 65% weight at >= 35%.
+            let chroma_w = ((u - 0.15) / 0.20).clamp(0.0, 1.0) * 0.65;
+            // Gate single-channel R/G/B sub-ramp blending above 25% so dim 20% blue/red patches
+            // (< 0.4 cd/m²) cannot drag down the shadow EOTF.
+            let direct_w = ((u - 0.25) / 0.20).clamp(0.0, 1.0) * 0.20;
             for c in 0..3 {
                 let raw_gray_c = if native_w_rgb[c] > 1e-6 {
                     (rgb_lin[c] / native_w_rgb[c]).clamp(0.0, 1.0)
                 } else {
                     lum_norm
                 };
-                // Anchor per-channel grayscale tracking to overall luminance (50%) +
-                // channel gray balance (50%) to prevent sensor noise from tinting midtones.
-                let gray_norm_c = (0.50 * lum_norm + 0.50 * raw_gray_c).clamp(0.0, 1.0);
-                let norm_c = if has_rgb_subramps {
+                let gray_norm_c =
+                    ((1.0 - chroma_w) * lum_norm + chroma_w * raw_gray_c).clamp(0.0, 1.0);
+                let norm_c = if has_rgb_subramps && direct_w > 0.0 {
                     let direct_val = sample_pchip(&direct_curves[c], u);
-                    (0.75 * gray_norm_c + 0.25 * direct_val).clamp(0.0, 1.0)
+                    ((1.0 - direct_w) * gray_norm_c + direct_w * direct_val).clamp(0.0, 1.0)
                 } else {
                     gray_norm_c
                 };
@@ -758,7 +820,7 @@ pub fn compute_vcgt_tables(
         // Fallback to luminance-only grayscale curve if primary matrix is degenerate
         let mut lum_curve = Vec::new();
         for &(u, ref reading) in &meas.grayscale {
-            if u > 0.001 && u <= 0.12 && (reading.y - lb) < dark_snr_floor {
+            if u > 0.001 && u <= 0.14 && (reading.y - lb) < dark_snr_floor {
                 continue;
             }
             let norm_y = ((reading.y - lb) / net_lw).clamp(0.0, 1.0);
@@ -787,14 +849,16 @@ pub fn compute_vcgt_tables(
             pts[last_idx] = (1.0, 1.0);
         }
 
-        // Synthesize smooth power-law shadow-toe knots if near-black patches were below sensor SNR floor
+        // Synthesize smooth, continuous power-law shadow-toe knots anchored to (u_first, y_first)
+        // using a blend of the local and midtone panel gamma so no kink or shadow hump develops.
         if let Some(&(u_first, y_first)) = pts.get(1) {
             if u_first > 0.035 && y_first > 1e-5 && y_first < 0.5 {
-                let gamma_toe = (y_first.ln() / u_first.ln()).clamp(1.8, 2.8);
+                let g_first = y_first.ln() / u_first.ln();
+                let g_toe = (0.5 * g_first + 0.5 * measured_midtone_gamma).clamp(1.8, 2.6);
                 let mut toe_pts = Vec::new();
-                for &u_toe in &[0.01, 0.02, 0.04, 0.06, 0.08] {
+                for &u_toe in &[0.01, 0.02, 0.04, 0.06, 0.08, 0.10] {
                     if u_toe < u_first - 0.008 {
-                        let y_toe = u_toe.powf(gamma_toe).min(y_first * 0.95);
+                        let y_toe = (y_first * (u_toe / u_first).powf(g_toe)).min(y_first * 0.95);
                         toe_pts.push((u_toe, y_toe));
                     }
                 }
@@ -866,6 +930,7 @@ pub fn compute_vcgt_tables(
             d65_rgb_gains: d65_gains,
             midtone_50_vcgt,
             lut_curves,
+            measured_midtone_gamma,
             used_measured_inversion: true,
             used_rgb_subramps: has_rgb_subramps,
         },
@@ -1089,6 +1154,30 @@ fn attach_metadata_and_vcgt(
     profile.write_tag(TagSignature::VcgtTag, Tag::VcgtCurves(vcgt_refs));
 }
 
+/// Construct the ICC profile's `rTRC / gTRC / bTRC` tone curve according to `trc_mode`.
+fn build_profile_trc_curve(
+    white_lum: f64,
+    black_lum: f64,
+    eotf: EotfConfig,
+    trc_mode: IccTrcMode,
+) -> ToneCurve {
+    match trc_mode {
+        IccTrcMode::KwinDirectVcgt => ToneCurve::new(2.2),
+        IccTrcMode::StrictTargetEotf => match eotf {
+            EotfConfig::PurePower { gamma } => ToneCurve::new(gamma.clamp(1.0, 4.0)),
+            EotfConfig::Bt1886 { gamma } if black_lum < 0.005 => {
+                // Zero-black OLED BT.1886 is identically V^gamma; using an exact parametric
+                // gamma avoids quantized near-black LUT inversion in KWin/lcms2.
+                ToneCurve::new(gamma.clamp(1.0, 4.0))
+            }
+            _ => {
+                let curve_data = build_eotf_lut(white_lum, black_lum, eotf);
+                ToneCurve::new_tabulated(&curve_data)
+            }
+        },
+    }
+}
+
 /// Generate a baseline ICC profile from white/black luminance values, display target, gamut, and EOTF.
 pub fn generate_bt1886_profile_with_eotf(
     display: DisplayTarget,
@@ -1097,8 +1186,8 @@ pub fn generate_bt1886_profile_with_eotf(
     black_lum: f64,
     eotf: EotfConfig,
 ) {
-    let curve_data = build_eotf_lut(white_lum, black_lum, eotf);
-    let trc_curve = ToneCurve::new_tabulated(&curve_data);
+    let trc_curve =
+        build_profile_trc_curve(white_lum, black_lum, eotf, IccTrcMode::KwinDirectVcgt);
     let curves = [&trc_curve, &trc_curve, &trc_curve];
 
     let mut profile = Profile::new_rgb(
@@ -1129,13 +1218,14 @@ pub fn generate_bt1886_profile_with_eotf(
 }
 
 /// Generate a calibrated ICC profile from real Spyder sensor measurements, display target,
-/// color gamut space, and chosen EOTF, computing the inverted 3-channel `vcgt` LUTs and saving
-/// to both the working directory and `~/.local/share/icc/`.
+/// color gamut space, chosen EOTF, and KWin/Wayland TRC mode, computing the inverted 3-channel
+/// `vcgt` LUTs and saving to both the working directory and `~/.local/share/icc/`.
 pub fn generate_profile_from_measurements(
     meas: &CalibrationMeasurements,
     display: DisplayTarget,
     gamut: ColorGamut,
     eotf: EotfConfig,
+    trc_mode: IccTrcMode,
 ) -> Result<(Vec<PathBuf>, VcgtSummary)> {
     // If white luminance is near-zero (e.g. cap was left on during a dry run),
     // fall back to sensible display defaults so profile creation still succeeds.
@@ -1203,8 +1293,7 @@ pub fn generate_profile_from_measurements(
         gamut.lcms_primaries()
     };
 
-    let curve_data = build_eotf_lut(white_lum, black_lum, eotf);
-    let trc_curve = ToneCurve::new_tabulated(&curve_data);
+    let trc_curve = build_profile_trc_curve(white_lum, black_lum, eotf, trc_mode);
     let curves = [&trc_curve, &trc_curve, &trc_curve];
 
     let mut profile = Profile::new_rgb(&white_xyy, &primaries, &curves)

@@ -7,8 +7,8 @@ use crate::driver::spyder::{CmdSet, SpyderWorker, XyzReading};
 use crate::icc::{
     bt1886_params, ciede2000, eotf_target_luminance, evaluate_grayscale_de00,
     evaluate_verification_patch_de00, generate_profile_from_measurements, sanitize_black_xyz,
-    xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget, EotfConfig, VcgtSummary,
-    VerificationPatchReading,
+    xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget, EotfConfig, IccTrcMode,
+    VcgtSummary, VerificationPatchReading,
 };
 
 /// Duration of the Yutani CRT terminal startup sequence.
@@ -1915,6 +1915,7 @@ struct YutaniApp {
     display_target: DisplayTarget,
     color_gamut: ColorGamut,
     eotf: EotfConfig,
+    icc_trc_mode: IccTrcMode,
     patch_preset: PatchPreset,
     oled_windowed_apl: bool,
     apply_panel_ccmx: bool,
@@ -1937,6 +1938,7 @@ impl YutaniApp {
             display_target: default_display,
             color_gamut: ColorGamut::default(),
             eotf: EotfConfig::default(),
+            icc_trc_mode: IccTrcMode::default(),
             patch_preset: PatchPreset::default(),
             oled_windowed_apl: default_display.is_oled(),
             apply_panel_ccmx: false,
@@ -2045,6 +2047,7 @@ impl YutaniApp {
             self.display_target,
             self.color_gamut,
             self.eotf,
+            self.icc_trc_mode,
         ) {
             Ok((saved_paths, vcgt_summary)) => {
                 self.status_log = format!(
@@ -2092,6 +2095,7 @@ impl eframe::App for YutaniApp {
         }
 
         let current_eotf = self.eotf;
+        let current_trc_mode = self.icc_trc_mode;
         let current_display = self.display_target;
         let current_gamut = self.color_gamut;
         let current_preset = self.patch_preset;
@@ -2300,6 +2304,17 @@ impl eframe::App for YutaniApp {
                             }
                         });
                     }
+
+                    ui.add_space(6.0);
+                    ui.label("WAYLAND / KWIN ICC PROFILE TRC MODE:");
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in IccTrcMode::ALL {
+                            let is_sel = self.icc_trc_mode == mode;
+                            if ui.selectable_label(is_sel, mode.button_label()).clicked() {
+                                self.icc_trc_mode = mode;
+                            }
+                        }
+                    });
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2961,6 +2976,14 @@ impl eframe::App for YutaniApp {
                             current_gamut.display_label()
                         ));
                         ui.label(format!("TARGET EOTF     : {}", current_eotf.display_label()));
+                        ui.label(format!(
+                            "ICC TRC MODE    : {}",
+                            current_trc_mode.display_label()
+                        ));
+                        ui.label(format!(
+                            "NATIVE GAMMA    : γ = {:.2} (Measured Midtone 20%–70%)",
+                            vcgt_summary.measured_midtone_gamma
+                        ));
                         ui.label(format!(
                             "PEAK WHITE (Lw) : {:.3} cd/m²  (CIE xy = {:.4}, {:.4})",
                             lw, wx, wy

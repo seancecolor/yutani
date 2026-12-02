@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "yutani"
-version = "0.1.9"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
