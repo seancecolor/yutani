@@ -424,12 +424,15 @@ impl SpyderSession {
 }
 
 enum WorkerCmd {
-    Measure { dark_averaging: bool },
+    Measure { token: u64, dark_averaging: bool },
     CalibrateBlack,
 }
 
 enum WorkerReply {
-    Measured(Result<XyzReading, String>),
+    Measured {
+        token: u64,
+        result: Result<XyzReading, String>,
+    },
     BlackCalibrated(Result<[f64; 3], String>),
 }
 
@@ -439,6 +442,8 @@ pub struct SpyderWorker {
     cmd_tx: Sender<WorkerCmd>,
     reply_rx: Receiver<WorkerReply>,
     in_flight: bool,
+    next_token: u64,
+    active_token: Option<u64>,
     pub vid_pid: (u16, u16),
     pub cmd_set: CmdSet,
     pub model_name: &'static str,
@@ -486,11 +491,14 @@ impl SpyderWorker {
 
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Measure { dark_averaging } => {
-                        let res = session
+                    WorkerCmd::Measure {
+                        token,
+                        dark_averaging,
+                    } => {
+                        let result = session
                             .measure_adaptive(dark_averaging)
                             .map_err(|e| format!("{e:#}"));
-                        let _ = reply_tx.send(WorkerReply::Measured(res));
+                        let _ = reply_tx.send(WorkerReply::Measured { token, result });
                     }
                     WorkerCmd::CalibrateBlack => {
                         let res = session.calibrate_black().map_err(|e| format!("{e:#}"));
@@ -520,6 +528,8 @@ impl SpyderWorker {
             cmd_tx,
             reply_rx,
             in_flight: false,
+            next_token: 0,
+            active_token: None,
             vid_pid,
             cmd_set,
             model_name,
@@ -539,17 +549,55 @@ impl SpyderWorker {
         self.in_flight
     }
 
+    /// Invalidate any in-flight optical read from a previous UI screen (e.g. Live OSD Alignment)
+    /// and discard any already-queued replies so subsequent patch measurements never consume
+    /// stale data (such as a Peak White OSD reading being recorded as 0% Black).
+    pub fn cancel_pending(&mut self) {
+        self.active_token = None;
+        self.drain_stale();
+    }
+
+    /// Non-blocking drain of any completed replies belonging to canceled requests.
+    pub fn drain_stale(&mut self) {
+        if self.active_token.is_some() {
+            return;
+        }
+        while let Ok(reply) = self.reply_rx.try_recv() {
+            match reply {
+                WorkerReply::Measured { .. } => {
+                    self.in_flight = false;
+                }
+                WorkerReply::BlackCalibrated(res) => {
+                    self.in_flight = false;
+                    if let Ok(bcal) = res {
+                        self.black_off = bcal;
+                        self.black_calibrated = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Trigger a non-blocking optical measurement on the worker thread.
     pub fn request_measure(&mut self, dark_averaging: bool) -> bool {
+        if self.active_token.is_none() {
+            self.drain_stale();
+        }
         if self.in_flight {
             return false;
         }
+        self.next_token = self.next_token.wrapping_add(1);
+        let token = self.next_token;
         if self
             .cmd_tx
-            .send(WorkerCmd::Measure { dark_averaging })
+            .send(WorkerCmd::Measure {
+                token,
+                dark_averaging,
+            })
             .is_ok()
         {
             self.in_flight = true;
+            self.active_token = Some(token);
             true
         } else {
             false
@@ -562,9 +610,14 @@ impl SpyderWorker {
             return None;
         }
         match self.reply_rx.try_recv() {
-            Ok(WorkerReply::Measured(res)) => {
+            Ok(WorkerReply::Measured { token, result }) => {
                 self.in_flight = false;
-                Some(res)
+                if self.active_token == Some(token) {
+                    self.active_token = None;
+                    Some(result)
+                } else {
+                    None
+                }
             }
             Ok(WorkerReply::BlackCalibrated(res)) => {
                 self.in_flight = false;
@@ -577,6 +630,7 @@ impl SpyderWorker {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.in_flight = false;
+                self.active_token = None;
                 Some(Err(String::from("Spyder worker thread disconnected")))
             }
         }
@@ -588,6 +642,7 @@ impl SpyderWorker {
         if self.in_flight {
             let _ = self.reply_rx.recv();
             self.in_flight = false;
+            self.active_token = None;
         }
         self.cmd_tx
             .send(WorkerCmd::CalibrateBlack)
@@ -600,7 +655,7 @@ impl SpyderWorker {
                 }
                 res
             }
-            Ok(WorkerReply::Measured(_)) => Err(String::from("unexpected worker reply")),
+            Ok(WorkerReply::Measured { .. }) => Err(String::from("unexpected worker reply")),
             Err(_) => Err(String::from("Spyder worker thread disconnected")),
         }
     }

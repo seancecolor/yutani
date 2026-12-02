@@ -6,8 +6,8 @@ use eframe::egui;
 use crate::driver::spyder::{CmdSet, SpyderWorker, XyzReading};
 use crate::icc::{
     bt1886_params, ciede2000, eotf_target_luminance, evaluate_grayscale_de00,
-    evaluate_verification_patch_de00, generate_profile_from_measurements, xyz_to_lab,
-    CalibrationMeasurements, ColorGamut, DisplayTarget, EotfConfig, VcgtSummary,
+    evaluate_verification_patch_de00, generate_profile_from_measurements, sanitize_black_xyz,
+    xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget, EotfConfig, VcgtSummary,
     VerificationPatchReading,
 };
 
@@ -1085,7 +1085,7 @@ fn draw_eotf_graph(
         painter.rect_stroke(plot, 0.0, egui::Stroke::new(1.0_f32, dim_amber));
 
         let lw = measurements.white.y.max(1.0);
-        let lb = measurements.black.y.clamp(0.0, lw * 0.2);
+        let (_, lb, _) = sanitize_black_xyz(measurements);
         let span = (lw - lb).max(1e-6);
 
         let to_screen = |u: f64, y_norm: f64| -> egui::Pos2 {
@@ -2083,6 +2083,9 @@ impl eframe::App for YutaniApp {
         // Global ESC key aborts fullscreen placement, measurement, or boot sequence
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !matches!(self.phase, AppPhase::Dashboard) {
+                if let Some(s) = &mut self.session {
+                    s.cancel_pending();
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 self.phase = AppPhase::Dashboard;
             }
@@ -2174,7 +2177,7 @@ impl eframe::App for YutaniApp {
                     ui.horizontal(|ui| {
                         ui.checkbox(
                             &mut self.oled_windowed_apl,
-                            "10% Windowed Patch + 20% Neutral Gray APL Stabilizer (Prevents OLED ABL Dimming)",
+                            "10% Windowed Patch + Black Surround (Prevents OLED ABL Dimming & Stray Light)",
                         );
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -2361,6 +2364,9 @@ impl eframe::App for YutaniApp {
                             }
 
                             if ui.button(" [ LIVE OSD WHITE & NITS METER ] ").clicked() {
+                                if let Some(s) = &mut self.session {
+                                    s.cancel_pending();
+                                }
                                 self.wayland_env_status = probe_wayland_color_environment();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                                 self.phase = AppPhase::OsdAlignment {
@@ -2372,6 +2378,9 @@ impl eframe::App for YutaniApp {
                             }
 
                             if ui.button(" [ INITIALIZE CALIBRATION SEQUENCE ] ").clicked() {
+                                if let Some(s) = &mut self.session {
+                                    s.cancel_pending();
+                                }
                                 self.wayland_env_status = probe_wayland_color_environment();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                                 self.phase = AppPhase::PlacementReticle;
@@ -2381,6 +2390,7 @@ impl eframe::App for YutaniApp {
 
                     // Poll non-blocking single read if in flight on Dashboard
                     if let Some(s) = &mut self.session {
+                        s.drain_stale();
                         if let Some(res) = s.poll_measure() {
                             match res {
                                 Ok(raw_r) => {
@@ -2513,9 +2523,15 @@ impl eframe::App for YutaniApp {
                     });
 
                 if cancel {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.phase = AppPhase::Dashboard;
                 } else if launch_osd {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
                     self.phase = AppPhase::OsdAlignment {
                         last_poll: Instant::now() - OSD_POLL_INTERVAL,
                         paused: false,
@@ -2524,6 +2540,9 @@ impl eframe::App for YutaniApp {
                     };
                     ctx.request_repaint();
                 } else if begin_sequence {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
                     let patches = build_calibration_patches(current_preset);
                     let cap = patches.len();
                     self.phase = AppPhase::Measuring {
@@ -2702,9 +2721,15 @@ impl eframe::App for YutaniApp {
                     });
 
                 if exit_to_dash {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.phase = AppPhase::Dashboard;
                 } else if proceed_to_cal {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
                     let patches = build_calibration_patches(current_preset);
                     let cap = patches.len();
                     self.phase = AppPhase::Measuring {
@@ -2716,6 +2741,7 @@ impl eframe::App for YutaniApp {
                     };
                     ctx.request_repaint();
                 } else if let Some(s) = &mut self.session {
+                    s.drain_stale();
                     if let Some(res) = s.poll_measure() {
                         if let Ok(raw_r) = res {
                             let r = if current_ccmx {
@@ -2753,11 +2779,12 @@ impl eframe::App for YutaniApp {
             } => {
                 let spec = patches[*current_index];
 
-                // When OLED Windowed APL mode is active, surround a 10% center patch window (360x360)
-                // with a constant ~20% APL neutral gray surround (RGB 118, 118, 118) so OLED/QD-OLED
-                // Auto Brightness Limiter (ABL) stays locked across all patches.
+                // When OLED Windowed APL mode is active, render a true 10% screen-area center
+                // patch (~31.6% linear dimension, min 420x420 logical px) on a pure black surround
+                // so OLED/QD-OLED Auto Brightness Limiter (ABL) stays inactive without bleeding
+                // surround light into the colorimeter lens during black and shadow-toe patches.
                 let bg_fill = if current_windowed_apl {
-                    egui::Color32::from_rgb(118, 118, 118)
+                    egui::Color32::BLACK
                 } else {
                     spec.color
                 };
@@ -2768,7 +2795,13 @@ impl eframe::App for YutaniApp {
                         let screen_rect = ui.max_rect();
                         let center = screen_rect.center();
                         let patch_rect = if current_windowed_apl {
-                            egui::Rect::from_center_size(center, egui::vec2(360.0, 360.0))
+                            let w = (screen_rect.width() * 0.316)
+                                .max(420.0)
+                                .min(screen_rect.width());
+                            let h = (screen_rect.height() * 0.316)
+                                .max(420.0)
+                                .min(screen_rect.height());
+                            egui::Rect::from_center_size(center, egui::vec2(w, h))
                         } else {
                             screen_rect
                         };
@@ -2792,7 +2825,7 @@ impl eframe::App for YutaniApp {
                                     patches.len(),
                                     spec.label,
                                     if current_windowed_apl {
-                                        "10% WINDOWED APL"
+                                        "10% WINDOWED OLED"
                                     } else {
                                         "FULLSCREEN"
                                     },
@@ -2805,8 +2838,25 @@ impl eframe::App for YutaniApp {
                             });
                     });
 
+                // Ensure any canceled in-flight read from a previous screen (such as Live OSD
+                // Alignment's Peak White read) completes and is discarded before settling and
+                // triggering the current patch's measurement.
+                let stale_busy = if !*awaiting_read {
+                    if let Some(s) = &mut self.session {
+                        s.drain_stale();
+                        s.is_busy()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
                 let elapsed = patch_shown_at.elapsed();
-                if elapsed < PATCH_SETTLE_DURATION {
+                if stale_busy {
+                    *patch_shown_at = Instant::now();
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                } else if elapsed < PATCH_SETTLE_DURATION {
                     // Keep repainting at 60 Hz during settle if FRC temporal dithering is active
                     if current_frc_dither {
                         ctx.request_repaint_after(Duration::from_millis(16));
@@ -2814,12 +2864,9 @@ impl eframe::App for YutaniApp {
                         ctx.request_repaint_after(PATCH_SETTLE_DURATION - elapsed);
                     }
                 } else if !*awaiting_read {
-                    // Panel has settled: dispatch non-blocking read to the Spyder worker thread
+                    // Panel has settled and worker is idle: dispatch non-blocking read
                     if let Some(s) = &mut self.session {
                         if s.request_measure(current_dark_avg) {
-                            *awaiting_read = true;
-                            ctx.request_repaint_after(Duration::from_millis(16));
-                        } else if s.is_busy() {
                             *awaiting_read = true;
                             ctx.request_repaint_after(Duration::from_millis(16));
                         } else {
@@ -2890,7 +2937,9 @@ impl eframe::App for YutaniApp {
                         ui.separator();
 
                         let lw = measurements.white.y;
-                        let lb = measurements.black.y;
+                        let (_, lb, _) = sanitize_black_xyz(measurements);
+                        let black_was_clamped =
+                            (measurements.black.y - lb).abs() > 0.01 && measurements.black.y > 0.0;
                         let contrast = if lb > 1e-5 { lw / lb } else { 0.0 };
                         let (a, b) = bt1886_params(lw, lb, current_eotf.gamma_value());
                         let (wx, wy, _) = measurements.white.to_xyy();
@@ -2916,7 +2965,14 @@ impl eframe::App for YutaniApp {
                             "PEAK WHITE (Lw) : {:.3} cd/m²  (CIE xy = {:.4}, {:.4})",
                             lw, wx, wy
                         ));
-                        ui.label(format!("BLACK LEVEL (Lb): {:.4} cd/m²", lb));
+                        if black_was_clamped {
+                            ui.label(format!(
+                                "BLACK LEVEL (Lb): {:.4} cd/m² (RAW {:.3} cd/m² IGNORED — CHECK SENSOR SEAL / AMBIENT LIGHT)",
+                                lb, measurements.black.y
+                            ));
+                        } else {
+                            ui.label(format!("BLACK LEVEL (Lb): {:.4} cd/m²", lb));
+                        }
                         if contrast > 0.0 {
                             ui.label(format!("CONTRAST RATIO  : {:.0} : 1", contrast));
                         } else {

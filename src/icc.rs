@@ -578,6 +578,29 @@ fn invert_measured_curve(samples: &[(f64, f64)], target_y: f64) -> f64 {
     y
 }
 
+/// Validate the measured black-level reading against peak white and red primary luminance.
+/// Rejects corrupted or stray-light-contaminated black readings (> 2% of peak white or >= 50%
+/// of the red primary) so a bad black reading can never collapse the primary matrix or lift
+/// the entire grayscale `vcgt` curve into washed-out gray.
+pub fn sanitize_black_xyz(meas: &CalibrationMeasurements) -> (f64, f64, f64) {
+    let lw = meas.white.y.max(1.0);
+    let max_plausible_black = (lw * 0.02).min(meas.red.y.max(0.0) * 0.5);
+    if meas.black.y < 0.0 || meas.black.y > max_plausible_black {
+        tracing::warn!(
+            "Implausible black reading Y={:.3} cd/m² vs white Y={:.2} cd/m²; using 0.0 floor",
+            meas.black.y,
+            lw
+        );
+        (0.0, 0.0, 0.0)
+    } else {
+        (
+            meas.black.x.max(0.0),
+            meas.black.y.max(0.0),
+            meas.black.z.max(0.0),
+        )
+    }
+}
+
 /// Build the 3-channel 1024-entry `vcgt` LUTs (`[Vec<u16>; 3]`) by decomposing the measured
 /// grayscale ramp into R, G, B primary contributions, computing D65 white-balance gains,
 /// and inverting each channel's measured electro-optical response against the target EOTF.
@@ -610,9 +633,7 @@ pub fn compute_vcgt_tables(
         );
     }
 
-    let bx = meas.black.x;
-    let by = meas.black.y;
-    let bz = meas.black.z;
+    let (bx, by, bz) = sanitize_black_xyz(meas);
 
     // Columns of primary matrix M_prim are the black-subtracted R, G, B primary XYZ vectors
     let m_prim = [
@@ -634,8 +655,12 @@ pub fn compute_vcgt_tables(
     ];
 
     let lw = meas.white.y.max(1.0);
-    let lb = meas.black.y.clamp(0.0, lw * 0.2);
+    let lb = by.clamp(0.0, lw * 0.02);
     let net_lw = (lw - lb).max(1e-6);
+    // Minimum reliable black-subtracted luminance (cd/m²) above the SpyderX2 ADC dark floor.
+    // On OLEDs, 2%–4% patches often quantize to 0 counts; skipping sub-floor knots and fitting
+    // a smooth power-law shadow toe prevents washed-out near-black shadow lift.
+    let dark_snr_floor = 0.12f64;
 
     let has_rgb_subramps = meas.primary_ramps.iter().all(|r| r.len() >= 2);
 
@@ -699,6 +724,9 @@ pub fn compute_vcgt_tables(
         // Extract per-channel optical output across the measured grayscale ramp
         let mut curves: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for &(u, ref reading) in &meas.grayscale {
+            if u > 0.001 && u <= 0.12 && (reading.y - lb) < dark_snr_floor {
+                continue;
+            }
             let dxyz = [
                 (reading.x - bx).max(0.0),
                 (reading.y - by).max(0.0),
@@ -730,6 +758,9 @@ pub fn compute_vcgt_tables(
         // Fallback to luminance-only grayscale curve if primary matrix is degenerate
         let mut lum_curve = Vec::new();
         for &(u, ref reading) in &meas.grayscale {
+            if u > 0.001 && u <= 0.12 && (reading.y - lb) < dark_snr_floor {
+                continue;
+            }
             let norm_y = ((reading.y - lb) / net_lw).clamp(0.0, 1.0);
             lum_curve.push((u.clamp(0.0, 1.0), norm_y));
         }
@@ -737,7 +768,8 @@ pub fn compute_vcgt_tables(
     };
 
     // Enforce strict monotonicity + endpoint anchoring (0.0 -> 0.0, 1.0 -> 1.0) on each channel curve
-    // with a Pool-Adjacent-Violators (PAVA) pass + strict epsilon slope so PCHIP never develops flat Mach-band plateaus.
+    // with smooth power-law shadow-toe synthesis below the colorimeter's dark SNR floor so PCHIP
+    // never develops flat plateaus or lifts near-black OLED shadows.
     let mut clean_curves: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for c in 0..3 {
         let mut pts = channel_curves[c].clone();
@@ -754,6 +786,24 @@ pub fn compute_vcgt_tables(
             let last_idx = pts.len() - 1;
             pts[last_idx] = (1.0, 1.0);
         }
+
+        // Synthesize smooth power-law shadow-toe knots if near-black patches were below sensor SNR floor
+        if let Some(&(u_first, y_first)) = pts.get(1) {
+            if u_first > 0.035 && y_first > 1e-5 && y_first < 0.5 {
+                let gamma_toe = (y_first.ln() / u_first.ln()).clamp(1.8, 2.8);
+                let mut toe_pts = Vec::new();
+                for &u_toe in &[0.01, 0.02, 0.04, 0.06, 0.08] {
+                    if u_toe < u_first - 0.008 {
+                        let y_toe = u_toe.powf(gamma_toe).min(y_first * 0.95);
+                        toe_pts.push((u_toe, y_toe));
+                    }
+                }
+                if !toe_pts.is_empty() {
+                    pts.splice(1..1, toe_pts);
+                }
+            }
+        }
+
         // Smooth out any localized non-monotonic sensor jitter across interior knots
         for _ in 0..3 {
             for i in 1..(pts.len() - 1) {
@@ -1095,12 +1145,10 @@ pub fn generate_profile_from_measurements(
     // so the ICC profile's whitepoint and primary luminance weights describe the post-VCGT state.
     let (vcgt_tables, vcgt_summary) = compute_vcgt_tables(meas, eotf);
 
+    let (_, safe_lb, _) = sanitize_black_xyz(meas);
     let (white_lum, black_lum) = if valid_optical {
         let max_gain = vcgt_summary.d65_rgb_gains[1].clamp(0.5, 1.0);
-        (
-            meas.white.y * max_gain,
-            meas.black.y.min(meas.white.y * 0.1),
-        )
+        (meas.white.y * max_gain, safe_lb)
     } else {
         (display.default_target_nits(), display.fallback_black_nits())
     };
