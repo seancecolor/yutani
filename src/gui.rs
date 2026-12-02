@@ -816,11 +816,12 @@ fn strip_ansi_escapes(raw_text: &str) -> String {
 }
 
 /// Query `kscreen-doctor -o` on KDE Plasma Wayland to detect whether any display output currently
-/// has an active ICC profile loaded.
+/// has an active ICC profile loaded (`ICC profile: != none` **and** `Color profile source: ICC`
+/// on that same output, ignoring inactive remembered ICC paths when `Color profile source: sRGB`).
 ///
 /// Returns:
-/// - `Some(Some(path))` if `kscreen-doctor` succeeded and an active ICC profile is loaded.
-/// - `Some(None)` if `kscreen-doctor` succeeded and all outputs report `ICC profile: none`.
+/// - `Some(Some(desc))` if `kscreen-doctor` succeeded and >= 1 output actively uses an ICC profile.
+/// - `Some(None)` if `kscreen-doctor` succeeded and no output actively uses an ICC profile.
 /// - `None` if `kscreen-doctor` is unavailable (non-KDE compositor).
 fn probe_kwin_active_icc() -> Option<Option<String>> {
     let output = std::process::Command::new("kscreen-doctor")
@@ -831,16 +832,76 @@ fn probe_kwin_active_icc() -> Option<Option<String>> {
         return None;
     }
     let clean = strip_ansi_escapes(&String::from_utf8_lossy(&output.stdout));
-    for line in clean.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(idx) = lower.find("icc profile:") {
-            let value = line[idx + "icc profile:".len()..].trim();
-            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
-                return Some(Some(value.to_string()));
+
+    let mut active_profiles: Vec<String> = Vec::new();
+    let mut cur_output_name = String::new();
+    let mut cur_icc: Option<String> = None;
+    let mut cur_source_is_icc = false;
+    let mut saw_color_source = false;
+
+    let flush_output = |active: &mut Vec<String>,
+                        name: &str,
+                        icc: &Option<String>,
+                        src_icc: bool,
+                        saw_src: bool| {
+        if let Some(path) = icc {
+            if src_icc || !saw_src {
+                if name.is_empty() {
+                    active.push(path.clone());
+                } else {
+                    active.push(format!("{name}: {path}"));
+                }
             }
         }
+    };
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Output:") {
+            flush_output(
+                &mut active_profiles,
+                &cur_output_name,
+                &cur_icc,
+                cur_source_is_icc,
+                saw_color_source,
+            );
+            cur_output_name = trimmed
+                .split_whitespace()
+                .nth(2)
+                .unwrap_or("Output")
+                .to_string();
+            cur_icc = None;
+            cur_source_is_icc = false;
+            saw_color_source = false;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(idx) = lower.find("icc profile:") {
+            let value = trimmed[idx + "icc profile:".len()..].trim();
+            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+                cur_icc = Some(value.to_string());
+            } else {
+                cur_icc = None;
+            }
+        } else if let Some(idx) = lower.find("color profile source:") {
+            let value = trimmed[idx + "color profile source:".len()..].trim();
+            saw_color_source = true;
+            cur_source_is_icc = value.eq_ignore_ascii_case("icc");
+        }
     }
-    Some(None)
+    flush_output(
+        &mut active_profiles,
+        &cur_output_name,
+        &cur_icc,
+        cur_source_is_icc,
+        saw_color_source,
+    );
+
+    if active_profiles.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(active_profiles.join(" | ")))
+    }
 }
 
 /// Probe the active Wayland / KWin / `colord` display color management state.
@@ -1307,7 +1368,7 @@ fn build_complete_debug_log(
     // 4. Complete Calibration Measurements & VCGT Solver Output
     if let Some((meas, vcgt, paths, cal_disp, cal_gamut, cal_eotf, cal_trc, cal_mode)) = cal_data {
         let lw = meas.white.y;
-        let (_, lb, _) = sanitize_black_xyz(meas);
+        let (_, lb, _) = sanitize_black_xyz(meas, cal_disp);
         let (a, b) = bt1886_params(lw, lb, cal_eotf.gamma_value());
         let is_verify = cal_mode == RunMode::VerifyActive;
         if is_verify {
@@ -1427,7 +1488,7 @@ fn build_complete_debug_log(
             let _ = writeln!(out, "--- SATURATION & COLORCHECKER VERIFICATION PATCHES ---");
             for vp in &meas.verification {
                 let (de00, tgt_xy) =
-                    evaluate_verification_patch_de00(vp, meas, cal_gamut, cal_eotf);
+                    evaluate_verification_patch_de00(vp, meas, cal_disp, cal_gamut, cal_eotf);
                 let _ = writeln!(
                     out,
                     "  {:<26} | rgb=[{:.3},{:.3},{:.3}] | {} | TgtXY=({:.4},{:.4}) | ΔE00={:.2}",
@@ -1594,6 +1655,7 @@ fn draw_deviation_bar(
 fn draw_eotf_graph(
     ui: &mut egui::Ui,
     measurements: &CalibrationMeasurements,
+    display: DisplayTarget,
     eotf: EotfConfig,
 ) {
     let amber = egui::Color32::from_rgb(255, 180, 40);
@@ -1633,7 +1695,7 @@ fn draw_eotf_graph(
         painter.rect_stroke(plot, 0.0, egui::Stroke::new(1.0_f32, dim_amber));
 
         let lw = measurements.white.y.max(1.0);
-        let (_, lb, _) = sanitize_black_xyz(measurements);
+        let (_, lb, _) = sanitize_black_xyz(measurements, display);
         let span = (lw - lb).max(1e-6);
 
         let to_screen = |u: f64, y_norm: f64| -> egui::Pos2 {
@@ -2727,11 +2789,16 @@ impl YutaniApp {
             self.refresh_wayland_env();
             let verified_kwin_icc = self.kwin_active_icc.clone();
             // Solve uncompensated residual directly against target EOTF (since KWin + ICC are active)
-            let (_, vcgt_summary) =
-                compute_vcgt_tables(&measurements, self.eotf, IccTrcMode::KwinDirectVcgt);
+            let (_, vcgt_summary) = compute_vcgt_tables(
+                &measurements,
+                self.display_target,
+                self.eotf,
+                IccTrcMode::KwinDirectVcgt,
+            );
+            let (_, safe_lb, _) = sanitize_black_xyz(&measurements, self.display_target);
             self.status_log = format!(
                 "POST-ICC VERIFICATION COMPLETE // EFFECTIVE GAMMA = {:.2} (Lw={:.2}, Lb={:.4})",
-                vcgt_summary.measured_midtone_gamma, measurements.white.y, measurements.black.y
+                vcgt_summary.measured_midtone_gamma, measurements.white.y, safe_lb
             );
             self.push_log(self.status_log.clone());
             if matches!(verified_kwin_icc, Some(None)) {
@@ -3860,9 +3927,15 @@ impl eframe::App for YutaniApp {
                         ui.separator();
 
                         let lw = measurements.white.y;
-                        let (_, lb, _) = sanitize_black_xyz(measurements);
+                        let (_, lb, _) = sanitize_black_xyz(measurements, current_display);
+                        let oled_dark_noise_zeroed = current_display.is_oled()
+                            && lb == 0.0
+                            && measurements.black.y > 0.0001
+                            && measurements.black.y < 0.08;
                         let black_was_clamped =
-                            (measurements.black.y - lb).abs() > 0.01 && measurements.black.y > 0.0;
+                            !oled_dark_noise_zeroed
+                                && (measurements.black.y - lb).abs() > 0.01
+                                && measurements.black.y > 0.0;
                         let contrast = if lb > 1e-5 { lw / lb } else { 0.0 };
                         let (a, b) = bt1886_params(lw, lb, current_eotf.gamma_value());
                         let (wx, wy, _) = measurements.white.to_xyy();
@@ -3901,7 +3974,12 @@ impl eframe::App for YutaniApp {
                             "PEAK WHITE (Lw) : {:.3} cd/m²  (CIE xy = {:.4}, {:.4})",
                             lw, wx, wy
                         ));
-                        if black_was_clamped {
+                        if oled_dark_noise_zeroed {
+                            ui.label(format!(
+                                "BLACK LEVEL (Lb): {:.4} cd/m² (OLED Zero-Black // {:.4} cd/m² sensor dark-noise floor zeroed)",
+                                lb, measurements.black.y
+                            ));
+                        } else if black_was_clamped {
                             ui.label(format!(
                                 "BLACK LEVEL (Lb): {:.4} cd/m² (RAW {:.3} cd/m² IGNORED — CHECK SENSOR SEAL / AMBIENT LIGHT)",
                                 lb, measurements.black.y
@@ -3960,7 +4038,7 @@ impl eframe::App for YutaniApp {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
-                            draw_eotf_graph(ui, measurements, current_eotf);
+                            draw_eotf_graph(ui, measurements, current_display, current_eotf);
                             ui.add_space(12.0);
                             draw_cie_gamut_graph(ui, measurements, current_gamut);
                         });
@@ -4073,6 +4151,7 @@ impl eframe::App for YutaniApp {
                                 let (de00, tgt_xy) = evaluate_verification_patch_de00(
                                     vpatch,
                                     measurements,
+                                    current_display,
                                     current_gamut,
                                     current_eotf,
                                 );

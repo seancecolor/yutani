@@ -675,13 +675,23 @@ fn invert_measured_curve(samples: &[(f64, f64)], target_y: f64) -> f64 {
     y
 }
 
-/// Validate the measured black-level reading against peak white and red primary luminance.
-/// Rejects corrupted or stray-light-contaminated black readings (> 2% of peak white or >= 50%
-/// of the red primary) so a bad black reading can never collapse the primary matrix or lift
-/// the entire grayscale `vcgt` curve into washed-out gray.
-pub fn sanitize_black_xyz(meas: &CalibrationMeasurements) -> (f64, f64, f64) {
+/// Validate the measured black-level reading against peak white, red primary luminance,
+/// and OLED dark-noise thresholds.
+///
+/// - On self-emissive OLEDs (`display.is_oled()`), black is physically `0.0000 cd/m²`; any reading
+///   below `0.08 cd/m²` (~3 SpyderX2 ADC dark-current counts) is snapped to `0.0` so 1–2 counts of
+///   uncalibrated sensor drift can never trigger a spurious BT.1886 black-lift `b` offset or disable
+///   the near-black OLED protection taper.
+/// - Rejects stray-light-contaminated black readings (> 2% of peak white or >= 50% of Red).
+pub fn sanitize_black_xyz(
+    meas: &CalibrationMeasurements,
+    display: DisplayTarget,
+) -> (f64, f64, f64) {
     let lw = meas.white.y.max(1.0);
     let max_plausible_black = (lw * 0.02).min(meas.red.y.max(0.0) * 0.5);
+    if display.is_oled() && meas.black.y < 0.08 {
+        return (0.0, 0.0, 0.0);
+    }
     if meas.black.y < 0.0 || meas.black.y > max_plausible_black {
         tracing::warn!(
             "Implausible black reading Y={:.3} cd/m² vs white Y={:.2} cd/m²; using 0.0 floor",
@@ -703,6 +713,7 @@ pub fn sanitize_black_xyz(meas: &CalibrationMeasurements) -> (f64, f64, f64) {
 /// and inverting each channel's measured electro-optical response against the target EOTF.
 pub fn compute_vcgt_tables(
     meas: &CalibrationMeasurements,
+    display: DisplayTarget,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
 ) -> ([Vec<u16>; 3], VcgtSummary) {
@@ -732,7 +743,7 @@ pub fn compute_vcgt_tables(
         );
     }
 
-    let (bx, by, bz) = sanitize_black_xyz(meas);
+    let (bx, by, bz) = sanitize_black_xyz(meas, display);
 
     // Columns of primary matrix M_prim are the black-subtracted R, G, B primary XYZ vectors
     let m_prim = [
@@ -1160,11 +1171,13 @@ pub fn evaluate_grayscale_de00(
 pub fn evaluate_verification_patch_de00(
     patch: &VerificationPatchReading,
     meas: &CalibrationMeasurements,
+    display: DisplayTarget,
     gamut: ColorGamut,
     eotf: EotfConfig,
 ) -> (f64, (f64, f64)) {
     let lw = meas.white.y.max(1.0);
-    let lb = meas.black.y.clamp(0.0, lw * 0.2);
+    let (safe_bx, safe_by, safe_bz) = sanitize_black_xyz(meas, display);
+    let lb = safe_by.clamp(0.0, lw * 0.2);
     let net_lw = (lw - lb).max(1e-6);
 
     // Target linear RGB stimulus under target EOTF
@@ -1187,9 +1200,9 @@ pub fn evaluate_verification_patch_de00(
     let (gx, gy, gz) = prim_xyz(&p.Green);
     let (bx, by, bz) = prim_xyz(&p.Blue);
 
-    let tgt_x = meas.black.x + net_lw * (rx * lin_rgb[0] + gx * lin_rgb[1] + bx * lin_rgb[2]);
-    let tgt_y = meas.black.y + net_lw * (ry * lin_rgb[0] + gy * lin_rgb[1] + by * lin_rgb[2]);
-    let tgt_z = meas.black.z + net_lw * (rz * lin_rgb[0] + gz * lin_rgb[1] + bz * lin_rgb[2]);
+    let tgt_x = safe_bx + net_lw * (rx * lin_rgb[0] + gx * lin_rgb[1] + bx * lin_rgb[2]);
+    let tgt_y = safe_by + net_lw * (ry * lin_rgb[0] + gy * lin_rgb[1] + by * lin_rgb[2]);
+    let tgt_z = safe_bz + net_lw * (rz * lin_rgb[0] + gz * lin_rgb[1] + bz * lin_rgb[2]);
 
     let sum_tgt = (tgt_x + tgt_y + tgt_z).max(1e-9);
     let tgt_xy = (tgt_x / sum_tgt, tgt_y / sum_tgt);
@@ -1331,7 +1344,7 @@ fn build_and_save_calibrated_profile(
     // fall back to sensible display defaults so profile creation still succeeds.
     let valid_optical = meas.white.y > 1.0 && (meas.red.y + meas.green.y + meas.blue.y) > 0.5;
 
-    let (_, safe_lb, _) = sanitize_black_xyz(meas);
+    let (_, safe_lb, _) = sanitize_black_xyz(meas, display);
     let (white_lum, black_lum) = if valid_optical {
         let max_gain = vcgt_summary.d65_rgb_gains[1].clamp(0.5, 1.0);
         (meas.white.y * max_gain, safe_lb)
@@ -1458,7 +1471,7 @@ pub fn generate_profile_from_measurements(
 ) -> Result<(Vec<PathBuf>, VcgtSummary)> {
     // Compute real measured-curve PCHIP inversion & D65 grey-balance VCGT tables first
     // so the ICC profile's whitepoint and primary luminance weights describe the post-VCGT state.
-    let (vcgt_tables, vcgt_summary) = compute_vcgt_tables(meas, eotf, trc_mode);
+    let (vcgt_tables, vcgt_summary) = compute_vcgt_tables(meas, display, eotf, trc_mode);
     let saved_paths = build_and_save_calibrated_profile(
         meas,
         display,
@@ -1487,8 +1500,8 @@ pub fn refine_profile_from_verification(
     refinement_pass: u32,
 ) -> Result<(Vec<PathBuf>, VcgtSummary)> {
     // Solve the uncompensated residual error curve directly from the post-ICC verification sweep
-    let (_, residual) = compute_vcgt_tables(verify_meas, eotf, IccTrcMode::KwinDirectVcgt);
-    let (_, safe_lb, _) = sanitize_black_xyz(base_meas);
+    let (_, residual) = compute_vcgt_tables(verify_meas, display, eotf, IccTrcMode::KwinDirectVcgt);
+    let (_, safe_lb, _) = sanitize_black_xyz(base_meas, display);
 
     let mut vcgt_tables: [Vec<u16>; 3] = [
         Vec::with_capacity(1024),
