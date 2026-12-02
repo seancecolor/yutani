@@ -6,10 +6,10 @@ use eframe::egui;
 
 use crate::driver::spyder::{CmdSet, SpyderWorker, XyzReading};
 use crate::icc::{
-    bt1886_params, ciede2000, eotf_target_luminance, evaluate_grayscale_de00,
-    evaluate_verification_patch_de00, generate_profile_from_measurements, sanitize_black_xyz,
-    xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget, EotfConfig, IccTrcMode,
-    VcgtSummary, VerificationPatchReading,
+    bt1886_params, ciede2000, compute_vcgt_tables, eotf_target_luminance,
+    evaluate_grayscale_de00, evaluate_verification_patch_de00, generate_profile_from_measurements,
+    sanitize_black_xyz, xyz_to_lab, CalibrationMeasurements, ColorGamut, DisplayTarget,
+    EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
 };
 
 /// Package version from `Cargo.toml`, displayed on the main console and embedded in debug logs.
@@ -634,6 +634,37 @@ fn build_calibration_patches(preset: PatchPreset) -> Vec<PatchSpec> {
         }
     }
 
+    patches
+}
+
+/// Build a fast 19-patch post-ICC verification suite (Black, White, R/G/B primaries,
+/// 9-step grayscale 10%..90%, and 5 key ColorChecker patches) to measure actual post-ICC
+/// display accuracy while the generated profile is active in KWin Wayland.
+fn build_verification_patches() -> Vec<PatchSpec> {
+    let mut patches = build_calibration_patches(PatchPreset::Standard14);
+    let check_specs: &[(&'static str, [u8; 3])] = &[
+        ("CC02 // LIGHT SKIN", [194, 150, 130]),
+        ("CC03 // BLUE SKY", [98, 122, 157]),
+        ("CC06 // BLUISH GREEN", [103, 189, 170]),
+        ("CC07 // ORANGE", [214, 126, 44]),
+        ("CC18 // CYAN", [8, 133, 161]),
+    ];
+    for &(label, rgb) in check_specs {
+        let stimulus_rgb = [
+            rgb[0] as f64 / 255.0,
+            rgb[1] as f64 / 255.0,
+            rgb[2] as f64 / 255.0,
+        ];
+        patches.push(PatchSpec {
+            label,
+            color: egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            exact_rgb: stimulus_rgb,
+            kind: PatchKind::Verification {
+                label,
+                stimulus_rgb,
+            },
+        });
+    }
     patches
 }
 
@@ -2313,13 +2344,22 @@ fn draw_boot_sequence(
     skip
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    /// Measure uncalibrated panel (`Color Profile: None`) and generate a new calibrated `.icc` file.
+    Calibrate,
+    /// Measure the display with the active KWin ICC profile enabled (read-only verification;
+    /// does not overwrite any `.icc` file).
+    VerifyActive,
+}
+
 enum AppPhase {
     /// Animated Yutani CRT terminal startup sequence.
     BootSequence { started_at: Instant },
     /// Main Yutani control console.
     Dashboard,
     /// Fullscreen target reticle for physical sensor placement on the monitor.
-    PlacementReticle,
+    PlacementReticle { run_mode: RunMode },
     /// Live continuous OSD Whitepoint (D65) & Luminance (Nits) alignment meter.
     OsdAlignment {
         last_poll: Instant,
@@ -2329,14 +2369,16 @@ enum AppPhase {
     },
     /// Active fullscreen patch display and hardware measurement sequence.
     Measuring {
+        run_mode: RunMode,
         patches: Vec<PatchSpec>,
         current_index: usize,
         patch_shown_at: Instant,
         awaiting_read: bool,
         readings: Vec<(PatchSpec, XyzReading)>,
     },
-    /// Completed calibration telemetry report.
+    /// Completed calibration or post-ICC verification telemetry report.
     Report {
+        run_mode: RunMode,
         measurements: CalibrationMeasurements,
         vcgt_summary: VcgtSummary,
         saved_paths: Vec<PathBuf>,
@@ -2499,6 +2541,7 @@ impl YutaniApp {
         &mut self,
         ctx: &egui::Context,
         readings: Vec<(PatchSpec, XyzReading)>,
+        run_mode: RunMode,
     ) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
 
@@ -2560,6 +2603,34 @@ impl YutaniApp {
             verification,
         };
 
+        if run_mode == RunMode::VerifyActive {
+            let (_, vcgt_summary) = compute_vcgt_tables(&measurements, self.eotf);
+            self.status_log = format!(
+                "POST-ICC VERIFICATION COMPLETE // EFFECTIVE GAMMA = {:.2} (Lw={:.2}, Lb={:.4})",
+                vcgt_summary.measured_midtone_gamma, measurements.white.y, measurements.black.y
+            );
+            self.push_log(self.status_log.clone());
+            self.last_calibration = Some((
+                measurements.clone(),
+                vcgt_summary.clone(),
+                Vec::new(),
+                self.display_target,
+                self.color_gamut,
+                self.eotf,
+                self.icc_trc_mode,
+            ));
+            self.phase = AppPhase::Report {
+                run_mode: RunMode::VerifyActive,
+                measurements,
+                vcgt_summary,
+                saved_paths: Vec::new(),
+                install_status: None,
+                custom_save_path: String::new(),
+                export_status: None,
+            };
+            return;
+        }
+
         match generate_profile_from_measurements(
             &measurements,
             self.display_target,
@@ -2596,6 +2667,7 @@ impl YutaniApp {
                     .map(|p| default_icc_export_path(p))
                     .unwrap_or_else(|| String::from("~/Documents/yutani_calibrated.icc"));
                 self.phase = AppPhase::Report {
+                    run_mode: RunMode::Calibrate,
                     measurements,
                     vcgt_summary,
                     saved_paths,
@@ -2954,7 +3026,20 @@ impl eframe::App for YutaniApp {
                                 }
                                 self.wayland_env_status = probe_wayland_color_environment();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                                self.phase = AppPhase::PlacementReticle;
+                                self.phase = AppPhase::PlacementReticle {
+                                    run_mode: RunMode::Calibrate,
+                                };
+                            }
+
+                            if ui.button(" [ VERIFY ACTIVE PROFILE (POST-ICC) ] ").clicked() {
+                                if let Some(s) = &mut self.session {
+                                    s.cancel_pending();
+                                }
+                                self.wayland_env_status = probe_wayland_color_environment();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                                self.phase = AppPhase::PlacementReticle {
+                                    run_mode: RunMode::VerifyActive,
+                                };
                             }
                         }
                     });
@@ -3038,7 +3123,8 @@ impl eframe::App for YutaniApp {
                 }
             }
 
-            AppPhase::PlacementReticle => {
+            AppPhase::PlacementReticle { run_mode } => {
+                let active_run_mode = *run_mode;
                 let start_now = ctx.input(|i| i.key_pressed(egui::Key::Space));
                 let open_osd = ctx.input(|i| i.key_pressed(egui::Key::O));
                 let mut begin_sequence = start_now;
@@ -3079,30 +3165,44 @@ impl eframe::App for YutaniApp {
 
                         ui.vertical_centered(|ui| {
                             ui.add_space(32.0);
-                            ui.heading(format!(
-                                "ALIGN SPYDER SENSOR ON {} CENTER RETICLE",
-                                current_display.full_name().to_ascii_uppercase()
-                            ));
-                            ui.label(format!(
-                                "1. Remove sensor lens cap and place flush against the {} panel.",
-                                current_display.full_name()
-                            ));
+                            if active_run_mode == RunMode::VerifyActive {
+                                ui.heading(format!(
+                                    "POST-ICC VERIFICATION // ALIGN SPYDER ON {} RETICLE",
+                                    current_display.full_name().to_ascii_uppercase()
+                                ));
+                                ui.label(
+                                    "1. Keep your new ICC profile ACTIVE in KDE Display Settings (read-only verification).",
+                                );
+                            } else {
+                                ui.heading(format!(
+                                    "ALIGN SPYDER SENSOR ON {} CENTER RETICLE",
+                                    current_display.full_name().to_ascii_uppercase()
+                                ));
+                                ui.label(format!(
+                                    "1. Remove sensor lens cap and place flush against the {} panel (set KDE Color Profile to None).",
+                                    current_display.full_name()
+                                ));
+                            }
                             ui.label(format!(
                                 "2. Wayland/CMS Check: {}",
                                 self.wayland_env_status
                             ));
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
-                                if ui.button(" [ LIVE OSD WHITE & NITS METER (O) ] ").clicked() {
+                                if active_run_mode == RunMode::Calibrate
+                                    && ui.button(" [ LIVE OSD WHITE & NITS METER (O) ] ").clicked()
+                                {
                                     launch_osd = true;
                                 }
-                                if ui
-                                    .button(format!(
+                                let engage_lbl = if active_run_mode == RunMode::VerifyActive {
+                                    String::from(" [ RUN 19-PATCH POST-ICC VERIFICATION (SPACE) ] ")
+                                } else {
+                                    format!(
                                         " [ ENGAGE {} SEQUENCE (SPACE) ] ",
                                         current_preset.short_label()
-                                    ))
-                                    .clicked()
-                                {
+                                    )
+                                };
+                                if ui.button(engage_lbl).clicked() {
                                     begin_sequence = true;
                                 }
                                 if ui.button(" [ ABORT (ESC) ] ").clicked() {
@@ -3118,7 +3218,7 @@ impl eframe::App for YutaniApp {
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.phase = AppPhase::Dashboard;
-                } else if launch_osd {
+                } else if launch_osd && active_run_mode == RunMode::Calibrate {
                     if let Some(s) = &mut self.session {
                         s.cancel_pending();
                     }
@@ -3133,9 +3233,14 @@ impl eframe::App for YutaniApp {
                     if let Some(s) = &mut self.session {
                         s.cancel_pending();
                     }
-                    let patches = build_calibration_patches(current_preset);
+                    let patches = if active_run_mode == RunMode::VerifyActive {
+                        build_verification_patches()
+                    } else {
+                        build_calibration_patches(current_preset)
+                    };
                     let cap = patches.len();
                     self.phase = AppPhase::Measuring {
+                        run_mode: active_run_mode,
                         patches,
                         current_index: 0,
                         patch_shown_at: Instant::now(),
@@ -3323,6 +3428,7 @@ impl eframe::App for YutaniApp {
                     let patches = build_calibration_patches(current_preset);
                     let cap = patches.len();
                     self.phase = AppPhase::Measuring {
+                        run_mode: RunMode::Calibrate,
                         patches,
                         current_index: 0,
                         patch_shown_at: Instant::now(),
@@ -3361,12 +3467,14 @@ impl eframe::App for YutaniApp {
             }
 
             AppPhase::Measuring {
+                run_mode,
                 patches,
                 current_index,
                 patch_shown_at,
                 awaiting_read,
                 readings,
             } => {
+                let active_run_mode = *run_mode;
                 let spec = patches[*current_index];
 
                 // When OLED Windowed APL mode is active, render a true 10% screen-area center
@@ -3489,7 +3597,7 @@ impl eframe::App for YutaniApp {
                             *current_index += 1;
                             if *current_index >= patches.len() {
                                 let completed = std::mem::take(readings);
-                                self.finalize_measurements(ctx, completed);
+                                self.finalize_measurements(ctx, completed, active_run_mode);
                             } else {
                                 *patch_shown_at = Instant::now();
                                 *awaiting_read = false;
@@ -3510,6 +3618,7 @@ impl eframe::App for YutaniApp {
             }
 
             AppPhase::Report {
+                run_mode,
                 measurements,
                 vcgt_summary,
                 saved_paths,
@@ -3517,16 +3626,24 @@ impl eframe::App for YutaniApp {
                 custom_save_path,
                 export_status,
             } => {
+                let report_run_mode = *run_mode;
                 let mut back_to_dash = false;
                 let mut trigger_install = false;
                 let mut trigger_browse_save = false;
                 let mut trigger_save_custom = false;
                 let mut trigger_export_log = false;
+                let mut trigger_verify_active = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.heading(format!(
-                            "YUTANI WAYLAND v{APP_VERSION} // CALIBRATION TELEMETRY REPORT"
-                        ));
+                        if report_run_mode == RunMode::VerifyActive {
+                            ui.heading(format!(
+                                "YUTANI WAYLAND v{APP_VERSION} // POST-ICC CALIBRATION VERIFICATION REPORT"
+                            ));
+                        } else {
+                            ui.heading(format!(
+                                "YUTANI WAYLAND v{APP_VERSION} // CALIBRATION TELEMETRY REPORT"
+                            ));
+                        }
                         ui.separator();
 
                         let lw = measurements.white.y;
@@ -3558,8 +3675,13 @@ impl eframe::App for YutaniApp {
                             "ICC TRC MODE    : {}",
                             current_trc_mode.display_label()
                         ));
+                        let gamma_hdr = if report_run_mode == RunMode::VerifyActive {
+                            "VERIFIED GAMMA  "
+                        } else {
+                            "NATIVE GAMMA    "
+                        };
                         ui.label(format!(
-                            "NATIVE GAMMA    : γ = {:.2} (Measured Midtone 20%–70%)",
+                            "{gamma_hdr}: γ = {:.2} (Measured Midtone 20%–70%)",
                             vcgt_summary.measured_midtone_gamma
                         ));
                         ui.label(format!(
@@ -3754,66 +3876,78 @@ impl eframe::App for YutaniApp {
 
                         ui.add_space(8.0);
                         ui.separator();
-                        ui.label("GENERATED ICC PROFILES:");
-                        for p in saved_paths.iter() {
-                            ui.monospace(format!("  -> {}", p.display()));
-                        }
-                        if let Some(status) = install_status.as_ref() {
-                            ui.monospace(format!("  WAYLAND / COLORD INSTALL: {status}"));
-                        }
-                        if let Some(exp) = export_status.as_ref() {
-                            ui.monospace(format!("  EXPORT COPY STATUS      : {exp}"));
-                        }
-                        ui.label(
-                            "KWin Wayland: System Settings -> Display & Monitor -> Display Configuration -> Color Profile -> Assign ICC Profile.",
-                        );
+                        if report_run_mode == RunMode::VerifyActive {
+                            ui.label("POST-ICC VERIFICATION MODE (READ-ONLY — NO .ICC PROFILE OVERWRITTEN)");
+                            if let Some(exp) = export_status.as_ref() {
+                                ui.monospace(format!("  EXPORT STATUS           : {exp}"));
+                            }
+                        } else {
+                            ui.label("GENERATED ICC PROFILES:");
+                            for p in saved_paths.iter() {
+                                ui.monospace(format!("  -> {}", p.display()));
+                            }
+                            if let Some(status) = install_status.as_ref() {
+                                ui.monospace(format!("  WAYLAND / COLORD INSTALL: {status}"));
+                            }
+                            if let Some(exp) = export_status.as_ref() {
+                                ui.monospace(format!("  EXPORT COPY STATUS      : {exp}"));
+                            }
+                            ui.label(
+                                "KWin Wayland: System Settings -> Display & Monitor -> Display Configuration -> Color Profile -> Assign ICC Profile.",
+                            );
 
-                        ui.add_space(10.0);
-                        ui.label("EXPORT / SAVE A COPY OF THIS .ICC PROFILE TO CUSTOM LOCATION:");
-                        let default_fname = saved_paths
-                            .first()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("yutani_calibrated.icc");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Destination Path:");
-                            let text_edit = egui::TextEdit::singleline(custom_save_path)
-                                .desired_width(440.0);
-                            ui.add(text_edit);
-                            if ui.button(" [ BROWSE... ] ").clicked() {
-                                trigger_browse_save = true;
-                            }
-                            if ui.button(" [ SAVE COPY TO PATH ] ").clicked() {
-                                trigger_save_custom = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Quick Folders:");
-                            for (label, prefix) in [
-                                ("~/Desktop", "~/Desktop"),
-                                ("~/Documents", "~/Documents"),
-                                ("~/Downloads", "~/Downloads"),
-                                ("~/.local/share/icc", "~/.local/share/icc"),
-                            ] {
-                                if ui.button(format!(" [ {label} ] ")).clicked() {
-                                    *custom_save_path = format!("{prefix}/{default_fname}");
+                            ui.add_space(10.0);
+                            ui.label("EXPORT / SAVE A COPY OF THIS .ICC PROFILE TO CUSTOM LOCATION:");
+                            let default_fname = saved_paths
+                                .first()
+                                .and_then(|p| p.file_name())
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("yutani_calibrated.icc");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Destination Path:");
+                                let text_edit = egui::TextEdit::singleline(custom_save_path)
+                                    .desired_width(440.0);
+                                ui.add(text_edit);
+                                if ui.button(" [ BROWSE... ] ").clicked() {
+                                    trigger_browse_save = true;
                                 }
-                            }
-                        });
+                                if ui.button(" [ SAVE COPY TO PATH ] ").clicked() {
+                                    trigger_save_custom = true;
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Quick Folders:");
+                                for (label, prefix) in [
+                                    ("~/Desktop", "~/Desktop"),
+                                    ("~/Documents", "~/Documents"),
+                                    ("~/Downloads", "~/Downloads"),
+                                    ("~/.local/share/icc", "~/.local/share/icc"),
+                                ] {
+                                    if ui.button(format!(" [ {label} ] ")).clicked() {
+                                        *custom_save_path = format!("{prefix}/{default_fname}");
+                                    }
+                                }
+                            });
+                        }
 
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(" [ INSTALL TO ~/.local/share/icc & REGISTER WITH COLORD ] ")
-                                .clicked()
-                            {
-                                trigger_install = true;
+                            if report_run_mode == RunMode::Calibrate {
+                                if ui
+                                    .button(" [ INSTALL TO ~/.local/share/icc & REGISTER WITH COLORD ] ")
+                                    .clicked()
+                                {
+                                    trigger_install = true;
+                                }
+                                if ui
+                                    .button(" [ SAVE .ICC COPY AS... (FILE DIALOG) ] ")
+                                    .clicked()
+                                {
+                                    trigger_browse_save = true;
+                                }
                             }
-                            if ui
-                                .button(" [ SAVE .ICC COPY AS... (FILE DIALOG) ] ")
-                                .clicked()
-                            {
-                                trigger_browse_save = true;
+                            if ui.button(" [ VERIFY ACTIVE PROFILE (POST-ICC) ] ").clicked() {
+                                trigger_verify_active = true;
                             }
                             if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
                                 trigger_export_log = true;
@@ -3950,7 +4084,16 @@ impl eframe::App for YutaniApp {
                         }
                     }
                 }
-                if back_to_dash {
+                if trigger_verify_active {
+                    if let Some(s) = &mut self.session {
+                        s.cancel_pending();
+                    }
+                    self.wayland_env_status = probe_wayland_color_environment();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    self.phase = AppPhase::PlacementReticle {
+                        run_mode: RunMode::VerifyActive,
+                    };
+                } else if back_to_dash {
                     self.phase = AppPhase::Dashboard;
                 }
             }

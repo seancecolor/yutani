@@ -341,16 +341,17 @@ fn build_eotf_lut(white_lum: f64, black_lum: f64, eotf: EotfConfig) -> Vec<u16> 
 /// SDR desktop compositor pipeline (`γ = 2.2` desktop surfaces).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum IccTrcMode {
-    /// Writes exact parametric `γ = 2.20` (`ToneCurve::new(2.2)`) into `rTRC / gTRC / bTRC`
-    /// while the 3x1024 `vcgt` LUT calibrates the physical panel to your chosen Target EOTF
-    /// (e.g. BT.1886 γ 2.40 or Pure γ 2.20). Matches KWin Plasma 6's `gamma22` SDR pipeline
-    /// and Windows Spyder `.icm` desktop contrast.
-    #[default]
-    KwinDirectVcgt,
     /// Writes the IEC 61966-2-1 sRGB piecewise curve into `rTRC / gTRC / bTRC` while `vcgt`
-    /// calibrates the panel to your Target EOTF. Guarantees exact 1:1 shadow pass-through
-    /// (`1->1, 2->2, 4->4, 8->8`) in sRGB-tagged apps like Okular/browsers with zero shadow lift.
+    /// calibrates the panel to your chosen Target EOTF (e.g. BT.1886 γ 2.40 or Pure γ 2.20).
+    /// Guarantees exact 1:1 shadow pass-through (`1->1, 2->2, 4->4, 8->8`) in KWin Wayland
+    /// and sRGB-tagged apps like Okular/browsers with zero compositor shadow lift.
+    #[default]
     KwinDirectSrgb,
+    /// Writes exact parametric `γ = 2.20` (`ToneCurve::new(2.2)`) into `rTRC / gTRC / bTRC`
+    /// while the 3x1024 `vcgt` LUT calibrates the physical panel to your chosen Target EOTF.
+    /// Matches Windows Spyder `.icm` profiles (note: sRGB-tagged apps like Okular will still
+    /// apply sRGB-piecewise -> γ 2.2 shadow lift on codes 1..16).
+    KwinDirectVcgt,
     /// Writes the chosen Target EOTF into `rTRC / gTRC / bTRC` (parametric gamma for pure-power
     /// and zero-black OLED BT.1886; 1024-entry table for lifted-black BT.1886 or sRGB).
     /// KWin will adapt sRGB/2.2 desktop windows onto a γ 2.40 reference display.
@@ -359,23 +360,23 @@ pub enum IccTrcMode {
 
 impl IccTrcMode {
     pub const ALL: [IccTrcMode; 3] = [
-        IccTrcMode::KwinDirectVcgt,
         IccTrcMode::KwinDirectSrgb,
+        IccTrcMode::KwinDirectVcgt,
         IccTrcMode::StrictTargetEotf,
     ];
 
     pub fn button_label(self) -> &'static str {
         match self {
+            Self::KwinDirectSrgb => " [ sRGB PASS-THROUGH TRC (ZERO SHADOW LIFT) ] ",
             Self::KwinDirectVcgt => " [ KWIN DIRECT VCGT (γ 2.2 TRC) ] ",
-            Self::KwinDirectSrgb => " [ sRGB PASS-THROUGH TRC (ZERO OKULAR LIFT) ] ",
             Self::StrictTargetEotf => " [ STRICT TARGET EOTF TRC ] ",
         }
     }
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC + Full Target VCGT)",
             Self::KwinDirectSrgb => "sRGB Pass-Through TRC (IEC sRGB TRC + Full Target VCGT)",
+            Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC + Full Target VCGT)",
             Self::StrictTargetEotf => "Strict Target EOTF TRC (Compositor Adapts sRGB/2.2 -> Target Gamma)",
         }
     }
@@ -912,15 +913,29 @@ pub fn compute_vcgt_tables(
         let v = i as f64 / 1023.0;
         let target_lum = eotf_target_luminance(v, lw, lb, eotf);
         let target_norm = ((target_lum - lb) / net_lw).clamp(0.0, 1.0);
+        // Smoothstep near-black taper below 6% for zero-black OLEDs so extrapolated shadow-toe
+        // boosts do not lift codes 1..4 into visible near-black glow.
+        let toe_blend = if lb < 0.005 && v < 0.06 {
+            let t = (v / 0.06).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
 
         for c in 0..3 {
             // Desired linear optical output for channel c (scaled by D65 whitepoint gain)
             let desired_y = (target_norm * d65_gains[c]).clamp(0.0, 1.0);
             // Invert the panel's measured response M_c(u) = desired_y -> drive signal u*
-            let drive_u = invert_measured_curve(&clean_curves[c], desired_y);
-            let u16_val = (drive_u * 65535.0).round() as u16;
+            let mut drive_u = invert_measured_curve(&clean_curves[c], desired_y);
+            if toe_blend < 1.0 && drive_u > v {
+                drive_u = v + toe_blend * (drive_u - v);
+            }
+            if let Some(&prev) = lut_curves[c].last() {
+                drive_u = drive_u.max(prev);
+            }
+            let u16_val = (drive_u.clamp(0.0, 1.0) * 65535.0).round() as u16;
             vcgt[c].push(u16_val);
-            lut_curves[c].push(drive_u);
+            lut_curves[c].push(drive_u.clamp(0.0, 1.0));
         }
     }
 
@@ -1060,11 +1075,15 @@ pub fn evaluate_grayscale_de00(
     let tgt_y = eotf_target_luminance(v, lw, lb, eotf).max(1e-6);
     let meas_y = reading.y.max(1e-6);
 
-    // Chromaticity-only ΔE00 against D65 at equal luminance
-    let eq_xn = meas_y * (0.3127 / 0.3290);
-    let eq_zn = meas_y * ((1.0 - 0.3127 - 0.3290) / 0.3290);
-    let lab_meas_eq = xyz_to_lab(reading.x, meas_y, reading.z, eq_xn, meas_y, eq_zn);
-    let de00_chroma = ciede2000((100.0, 0.0, 0.0), lab_meas_eq);
+    // Chromaticity-only ΔE00 against D65 at equal luminance (undefined at 0 cd/m² OLED black)
+    let de00_chroma = if reading.y < 0.01 {
+        0.0
+    } else {
+        let eq_xn = meas_y * (0.3127 / 0.3290);
+        let eq_zn = meas_y * ((1.0 - 0.3127 - 0.3290) / 0.3290);
+        let lab_meas_eq = xyz_to_lab(reading.x, meas_y, reading.z, eq_xn, meas_y, eq_zn);
+        ciede2000((100.0, 0.0, 0.0), lab_meas_eq)
+    };
 
     // Full 3D ΔE00 (including both EOTF luminance error and D65 chromaticity error)
     let xn = lw * (0.3127 / 0.3290);
@@ -1198,7 +1217,7 @@ pub fn generate_bt1886_profile_with_eotf(
     eotf: EotfConfig,
 ) {
     let trc_curve =
-        build_profile_trc_curve(white_lum, black_lum, eotf, IccTrcMode::KwinDirectVcgt);
+        build_profile_trc_curve(white_lum, black_lum, eotf, IccTrcMode::default());
     let curves = [&trc_curve, &trc_curve, &trc_curve];
 
     let mut profile = Profile::new_rgb(
@@ -1271,13 +1290,24 @@ pub fn generate_profile_from_measurements(
         }
     };
 
-    // Use standard reference primaries when Rec.709 or Display P3 is targeted so KWin's
-    // 3x3 gamut shader maps accurately without colorimeter metameric cross-tinting;
-    // use validated measured primaries when Native Wide Gamut is explicitly selected.
-    let primaries = if valid_optical && matches!(gamut, ColorGamut::Native) {
-        let (rx, ry, r_lum) = meas.red.to_xyy();
-        let (gx, gy, g_lum) = meas.green.to_xyy();
-        let (bx, by, b_lum) = meas.blue.to_xyy();
+    // Write validated measured panel primaries into `rXYZ / gXYZ / bXYZ` so KWin's 3x3 gamut
+    // shader corrects panel primary overshoot (e.g. wide-gamut Blue/Cyan/Green drift) against
+    // the target space; fall back to standard reference primaries if measurements fail bounds.
+    let (rx, ry, r_lum) = meas.red.to_xyy();
+    let (gx, gy, g_lum) = meas.green.to_xyy();
+    let (bx, by, b_lum) = meas.blue.to_xyy();
+    let primaries_sane = valid_optical
+        && r_lum > 1.0
+        && g_lum > 1.0
+        && b_lum > 0.5
+        && (0.58..=0.72).contains(&rx)
+        && (0.28..=0.38).contains(&ry)
+        && (0.18..=0.36).contains(&gx)
+        && (0.55..=0.75).contains(&gy)
+        && (0.12..=0.18).contains(&bx)
+        && (0.03..=0.10).contains(&by);
+
+    let primaries = if primaries_sane {
         let gains = vcgt_summary.d65_rgb_gains;
         let r_eff = r_lum * gains[0];
         let g_eff = g_lum * gains[1];
@@ -1285,18 +1315,18 @@ pub fn generate_profile_from_measurements(
         let lum_sum = (r_eff + g_eff + b_eff).max(1e-6);
         CIExyYTRIPLE {
             Red: CIExyY {
-                x: rx.clamp(0.60, 0.72),
-                y: ry.clamp(0.28, 0.36),
+                x: rx,
+                y: ry,
                 Y: r_eff / lum_sum,
             },
             Green: CIExyY {
-                x: gx.clamp(0.20, 0.35),
-                y: gy.clamp(0.58, 0.74),
+                x: gx,
+                y: gy,
                 Y: g_eff / lum_sum,
             },
             Blue: CIExyY {
-                x: bx.clamp(0.13, 0.17),
-                y: by.clamp(0.04, 0.09),
+                x: bx,
+                y: by,
                 Y: b_eff / lum_sum,
             },
         }
