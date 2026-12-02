@@ -343,10 +343,14 @@ fn build_eotf_lut(white_lum: f64, black_lum: f64, eotf: EotfConfig) -> Vec<u16> 
 pub enum IccTrcMode {
     /// Writes exact parametric `γ = 2.20` (`ToneCurve::new(2.2)`) into `rTRC / gTRC / bTRC`
     /// while the 3x1024 `vcgt` LUT calibrates the physical panel to your chosen Target EOTF
-    /// (e.g. BT.1886 γ 2.40 or Pure γ 2.20). Prevents KWin Wayland from applying an extra
-    /// `v^(2.2 / 2.4)` desktop shadow lift (matching Windows Spyder `.icm` desktop contrast).
+    /// (e.g. BT.1886 γ 2.40 or Pure γ 2.20). Matches KWin Plasma 6's `gamma22` SDR pipeline
+    /// and Windows Spyder `.icm` desktop contrast.
     #[default]
     KwinDirectVcgt,
+    /// Writes the IEC 61966-2-1 sRGB piecewise curve into `rTRC / gTRC / bTRC` while `vcgt`
+    /// calibrates the panel to your Target EOTF. Guarantees exact 1:1 shadow pass-through
+    /// (`1->1, 2->2, 4->4, 8->8`) in sRGB-tagged apps like Okular/browsers with zero shadow lift.
+    KwinDirectSrgb,
     /// Writes the chosen Target EOTF into `rTRC / gTRC / bTRC` (parametric gamma for pure-power
     /// and zero-black OLED BT.1886; 1024-entry table for lifted-black BT.1886 or sRGB).
     /// KWin will adapt sRGB/2.2 desktop windows onto a γ 2.40 reference display.
@@ -354,22 +358,25 @@ pub enum IccTrcMode {
 }
 
 impl IccTrcMode {
-    pub const ALL: [IccTrcMode; 2] = [
+    pub const ALL: [IccTrcMode; 3] = [
         IccTrcMode::KwinDirectVcgt,
+        IccTrcMode::KwinDirectSrgb,
         IccTrcMode::StrictTargetEotf,
     ];
 
     pub fn button_label(self) -> &'static str {
         match self {
-            Self::KwinDirectVcgt => " [ KWIN DIRECT VCGT (γ 2.2 TRC // NO DESKTOP LIFT) ] ",
-            Self::StrictTargetEotf => " [ STRICT TARGET EOTF TRC (COMPOSITOR ADAPTATION) ] ",
+            Self::KwinDirectVcgt => " [ KWIN DIRECT VCGT (γ 2.2 TRC) ] ",
+            Self::KwinDirectSrgb => " [ sRGB PASS-THROUGH TRC (ZERO OKULAR LIFT) ] ",
+            Self::StrictTargetEotf => " [ STRICT TARGET EOTF TRC ] ",
         }
     }
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC Pass-Through + Full Target VCGT)",
-            Self::StrictTargetEotf => "Strict Target EOTF TRC (Compositor Adapts sRGB/2.2 Desktop -> Target Gamma)",
+            Self::KwinDirectVcgt => "KWin Direct VCGT (Parametric γ 2.2 TRC + Full Target VCGT)",
+            Self::KwinDirectSrgb => "sRGB Pass-Through TRC (IEC sRGB TRC + Full Target VCGT)",
+            Self::StrictTargetEotf => "Strict Target EOTF TRC (Compositor Adapts sRGB/2.2 -> Target Gamma)",
         }
     }
 }
@@ -1163,6 +1170,10 @@ fn build_profile_trc_curve(
 ) -> ToneCurve {
     match trc_mode {
         IccTrcMode::KwinDirectVcgt => ToneCurve::new(2.2),
+        IccTrcMode::KwinDirectSrgb => {
+            let curve_data = build_eotf_lut(100.0, 0.0, EotfConfig::Srgb);
+            ToneCurve::new_tabulated(&curve_data)
+        }
         IccTrcMode::StrictTargetEotf => match eotf {
             EotfConfig::PurePower { gamma } => ToneCurve::new(gamma.clamp(1.0, 4.0)),
             EotfConfig::Bt1886 { gamma } if black_lum < 0.005 => {

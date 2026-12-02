@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,9 @@ use crate::icc::{
     VcgtSummary, VerificationPatchReading,
 };
 
+/// Package version from `Cargo.toml`, displayed on the main console and embedded in debug logs.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Duration of the Yutani CRT terminal startup sequence.
 const BOOT_SEQUENCE_DURATION: Duration = Duration::from_millis(3000);
 
@@ -18,12 +22,13 @@ const BOOT_SEQUENCE_DURATION: Duration = Duration::from_millis(3000);
 const PATCH_SETTLE_DURATION: Duration = Duration::from_millis(450);
 
 pub fn run_gui() -> eframe::Result<()> {
+    let window_title = format!("YUTANI v{APP_VERSION} // COLORIMETRY SUBSYSTEM");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("yutani.calibration")
-            .with_title("YUTANI // COLORIMETRY SUBSYSTEM")
+            .with_title(window_title.clone())
             .with_icon(std::sync::Arc::new(build_yutani_window_icon()))
-            .with_inner_size([960.0, 680.0])
+            .with_inner_size([960.0, 720.0])
             .with_fullscreen(false),
         follow_system_theme: false,
         default_theme: eframe::Theme::Dark,
@@ -31,7 +36,7 @@ pub fn run_gui() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "YUTANI // COLORIMETRY SUBSYSTEM",
+        &window_title,
         options,
         Box::new(|cc| {
             configure_yutani_theme(&cc.egui_ctx);
@@ -949,6 +954,440 @@ fn save_icc_profile_copy(
         .map_err(|e| format!("Failed to write ICC copy to {}: {e}", final_dest.display()))?;
 
     Ok(final_dest)
+}
+
+/// Build the default destination path for exporting a complete Yutani diagnostic `.txt` log.
+fn default_debug_log_path(display: DisplayTarget) -> String {
+    let fname = format!(
+        "Yutani_v{}_{}_debug_log.txt",
+        APP_VERSION,
+        display.short_code()
+    );
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = PathBuf::from(&home);
+        let docs_dir = home_dir.join("Documents");
+        if docs_dir.is_dir() {
+            return docs_dir.join(&fname).to_string_lossy().into_owned();
+        }
+        return home_dir.join(&fname).to_string_lossy().into_owned();
+    }
+    fname
+}
+
+/// Open a native KDE Plasma (`kdialog`) or FreeDesktop (`zenity`) Save File dialog to let the
+/// user choose where to save the diagnostic `.txt` log. Falls back directly to `default_path`
+/// if neither dialog utility is installed.
+fn pick_debug_log_save_path(default_path: &str) -> Result<Option<PathBuf>, String> {
+    if let Ok(out) = std::process::Command::new("kdialog")
+        .arg("--title")
+        .arg("Yutani — Export Complete Debug Log")
+        .arg("--getsavefilename")
+        .arg(default_path)
+        .arg("Text Log Files (*.txt *.log)")
+        .output()
+    {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !chosen.is_empty() {
+                return Ok(Some(PathBuf::from(chosen)));
+            }
+        }
+        return Ok(None);
+    }
+
+    if let Ok(out) = std::process::Command::new("zenity")
+        .arg("--file-selection")
+        .arg("--save")
+        .arg("--confirm-overwrite")
+        .arg("--title=Yutani — Export Complete Debug Log")
+        .arg(format!("--filename={default_path}"))
+        .arg("--file-filter=Text Log Files (*.txt, *.log) | *.txt *.log")
+        .output()
+    {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !chosen.is_empty() {
+                return Ok(Some(PathBuf::from(chosen)));
+            }
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(PathBuf::from(default_path)))
+}
+
+/// Write the complete diagnostic log text to disk, ensuring a `.txt` or `.log` extension.
+fn write_debug_log_file(dest: &std::path::Path, content: &str) -> Result<PathBuf, String> {
+    let mut final_dest = dest.to_path_buf();
+    let has_txt_ext = final_dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            lower == "txt" || lower == "log"
+        })
+        .unwrap_or(false);
+    if !has_txt_ext {
+        final_dest.set_extension("txt");
+    }
+    if let Some(parent) = final_dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(&final_dest, content)
+        .map_err(|e| format!("Failed to write debug log to {}: {e}", final_dest.display()))?;
+    Ok(final_dest)
+}
+
+/// Format a single `XyzReading` with full raw, net, secondary, XYZ, and xyY fields for debug logs.
+fn format_reading_detail(r: &XyzReading) -> String {
+    let (cx, cy, lum) = r.to_xyy();
+    format!(
+        "Y={lum:8.4} cd/m² | xy=({cx:.5}, {cy:.5}) | XYZ=({:.5}, {:.5}, {:.5}) | raw={:?} net=[{:.1},{:.1},{:.1}] sec_raw={:?} samples={}",
+        r.x,
+        r.y,
+        r.z,
+        r.raw_counts,
+        r.net_counts[0],
+        r.net_counts[1],
+        r.net_counts[2],
+        r.secondary_raw_counts,
+        r.sample_count
+    )
+}
+
+/// Capture full diagnostic snapshot of Yutani, the Spyder hardware/calibration matrices,
+/// Wayland/KWin display outputs, active settings, complete calibration measurements, 1D VCGT LUT,
+/// and session event history as a plain-text file suitable for sharing/debugging.
+#[allow(clippy::too_many_arguments)]
+fn build_complete_debug_log(
+    session: Option<&SpyderWorker>,
+    wayland_env_status: &str,
+    status_log: &str,
+    display_target: DisplayTarget,
+    color_gamut: ColorGamut,
+    eotf: EotfConfig,
+    icc_trc_mode: IccTrcMode,
+    patch_preset: PatchPreset,
+    oled_windowed_apl: bool,
+    apply_panel_ccmx: bool,
+    dark_patch_averaging: bool,
+    ten_bit_frc_dither: bool,
+    target_nits: f64,
+    last_single_read: Option<&XyzReading>,
+    cal_data: Option<(
+        &CalibrationMeasurements,
+        &VcgtSummary,
+        &[PathBuf],
+        DisplayTarget,
+        ColorGamut,
+        EotfConfig,
+        IccTrcMode,
+    )>,
+    event_log: &[String],
+) -> String {
+    let mut out = String::with_capacity(16 * 1024);
+
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    let _ = writeln!(out, "YUTANI WAYLAND DISPLAY PROFILER — COMPLETE DIAGNOSTIC LOG");
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    let _ = writeln!(out, "Yutani Version      : v{APP_VERSION}");
+    let _ = writeln!(
+        out,
+        "WAYLAND_DISPLAY     : {}",
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| String::from("<unset>"))
+    );
+    let _ = writeln!(
+        out,
+        "XDG_CURRENT_DESKTOP : {}",
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| String::from("<unset>"))
+    );
+    let _ = writeln!(
+        out,
+        "XDG_SESSION_TYPE    : {}",
+        std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| String::from("<unset>"))
+    );
+    let _ = writeln!(out, "Wayland / CMS Probe : {wayland_env_status}");
+    let _ = writeln!(out, "Current Status Line : {status_log}");
+    let _ = writeln!(out);
+
+    // 1. Active Settings
+    let _ = writeln!(out, "--- ACTIVE CALIBRATION SETTINGS ---");
+    let _ = writeln!(
+        out,
+        "Display Target      : {} ({})",
+        display_target.full_name(),
+        display_target.panel_spec()
+    );
+    let _ = writeln!(out, "Color Gamut         : {}", color_gamut.display_label());
+    let _ = writeln!(out, "Target EOTF         : {}", eotf.display_label());
+    let _ = writeln!(out, "ICC TRC Mode        : {}", icc_trc_mode.display_label());
+    let _ = writeln!(out, "Patch Suite Preset  : {}", patch_preset.short_label());
+    let _ = writeln!(out, "OLED 10% Windowed   : {oled_windowed_apl}");
+    let _ = writeln!(out, "Panel 3x3 CCMX      : {apply_panel_ccmx}");
+    let _ = writeln!(out, "Dark 3x Averaging   : {dark_patch_averaging}");
+    let _ = writeln!(out, "10-Bit FRC Dither   : {ten_bit_frc_dither}");
+    let _ = writeln!(out, "OSD Target Nits     : {target_nits:.1} cd/m²");
+    let _ = writeln!(out);
+
+    // 2. Colorimeter Hardware & Factory EEPROM Matrices
+    let _ = writeln!(out, "--- CONNECTED COLORIMETER & FACTORY CALIBRATION ---");
+    if let Some(s) = session {
+        let _ = writeln!(
+            out,
+            "Instrument          : {} [{:04x}:{:04x}] (CmdSet: {})",
+            s.model_name,
+            s.vid_pid.0,
+            s.vid_pid.1,
+            s.cmd_set.name()
+        );
+        let _ = writeln!(
+            out,
+            "Firmware / Serial   : FW={} // SN={}",
+            s.firmware_version, s.serial_number
+        );
+        let _ = writeln!(out, "Integration Time    : {} ms", s.integration_ms);
+        let _ = writeln!(
+            out,
+            "Factory setup_off   : {:?} (secondary: {:?})",
+            s.setup_off, s.secondary_setup_off
+        );
+        let _ = writeln!(
+            out,
+            "Dark Calibration    : calibrated={} // black_off={:?}",
+            s.black_calibrated, s.black_off
+        );
+        let _ = writeln!(out, "Primary 3x3 Matrix (sensor -> CIE XYZ):");
+        for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.matrix.iter()) {
+            let _ = writeln!(
+                out,
+                "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
+                row[0], row[1], row[2]
+            );
+        }
+        let _ = writeln!(out, "Secondary 3x3 Matrix:");
+        for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.secondary_matrix.iter()) {
+            let _ = writeln!(
+                out,
+                "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
+                row[0], row[1], row[2]
+            );
+        }
+    } else {
+        let _ = writeln!(out, "Instrument          : OFFLINE / NOT CONNECTED");
+    }
+    let _ = writeln!(out);
+
+    // 3. Last Single Spot Measurement
+    if let Some(r) = last_single_read {
+        let _ = writeln!(out, "--- LAST SINGLE SPOT MEASUREMENT ---");
+        let _ = writeln!(out, "  {}", format_reading_detail(r));
+        let _ = writeln!(out);
+    }
+
+    // 4. Complete Calibration Measurements & VCGT Solver Output
+    if let Some((meas, vcgt, paths, cal_disp, cal_gamut, cal_eotf, cal_trc)) = cal_data {
+        let lw = meas.white.y;
+        let (_, lb, _) = sanitize_black_xyz(meas);
+        let (a, b) = bt1886_params(lw, lb, cal_eotf.gamma_value());
+        let _ = writeln!(out, "--- CALIBRATION RUN SUMMARY ---");
+        let _ = writeln!(out, "Display             : {}", cal_disp.full_name());
+        let _ = writeln!(out, "Gamut               : {}", cal_gamut.display_label());
+        let _ = writeln!(out, "Target EOTF         : {}", cal_eotf.display_label());
+        let _ = writeln!(out, "ICC TRC Mode        : {}", cal_trc.display_label());
+        let _ = writeln!(
+            out,
+            "Native Midtone γ    : {:.3} (20%–70%)",
+            vcgt.measured_midtone_gamma
+        );
+        let _ = writeln!(
+            out,
+            "Black Level (Lb)    : sanitized={:.5} cd/m² (raw={:.5} cd/m²)",
+            lb, meas.black.y
+        );
+        let _ = writeln!(
+            out,
+            "BT.1886 Params      : a={:.5}, b={:.6} (γ={:.2})",
+            a,
+            b,
+            cal_eotf.gamma_value()
+        );
+        let _ = writeln!(
+            out,
+            "D65 VCGT Gains      : R={:.4}, G={:.4}, B={:.4} (measured_inv={}, rgb_subramps={})",
+            vcgt.d65_rgb_gains[0],
+            vcgt.d65_rgb_gains[1],
+            vcgt.d65_rgb_gains[2],
+            vcgt.used_measured_inversion,
+            vcgt.used_rgb_subramps
+        );
+        let _ = writeln!(
+            out,
+            "VCGT @ 50% Input    : R={:.5} ({:+.2}%), G={:.5} ({:+.2}%), B={:.5} ({:+.2}%)",
+            vcgt.midtone_50_vcgt[0],
+            (vcgt.midtone_50_vcgt[0] - 0.5) * 100.0,
+            vcgt.midtone_50_vcgt[1],
+            (vcgt.midtone_50_vcgt[1] - 0.5) * 100.0,
+            vcgt.midtone_50_vcgt[2],
+            (vcgt.midtone_50_vcgt[2] - 0.5) * 100.0,
+        );
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- PRIMARY & ENDPOINT MEASUREMENTS ---");
+        let _ = writeln!(out, "  BLACK : {}", format_reading_detail(&meas.black));
+        let _ = writeln!(out, "  WHITE : {}", format_reading_detail(&meas.white));
+        let _ = writeln!(out, "  RED   : {}", format_reading_detail(&meas.red));
+        let _ = writeln!(out, "  GREEN : {}", format_reading_detail(&meas.green));
+        let _ = writeln!(out, "  BLUE  : {}", format_reading_detail(&meas.blue));
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- GRAYSCALE RAMP & COMPUTED VCGT LUT ---");
+        for &(v, ref reading) in &meas.grayscale {
+            let target_y = eotf_target_luminance(v, lw, lb, cal_eotf);
+            let (de00_ch, de00_full) = evaluate_grayscale_de00(v, reading, lw, lb, cal_eotf);
+            let in_8 = (v * 255.0).round() as i32;
+            let lut = vcgt.sample_rgb(v);
+            let r_8 = (lut[0] * 255.0).round() as i32;
+            let g_8 = (lut[1] * 255.0).round() as i32;
+            let b_8 = (lut[2] * 255.0).round() as i32;
+            let _ = writeln!(
+                out,
+                "  {:>5.1}% (In {:>3}) | {} | TgtY={:>7.3} (ΔY {:+6.3}) | ΔE00={:>5.2} (C:{:>5.2}) | LUT8 R:{:>3}({:+3}) G:{:>3}({:+3}) B:{:>3}({:+3}) | LUTf=({:.5},{:.5},{:.5})",
+                v * 100.0,
+                in_8,
+                format_reading_detail(reading),
+                target_y,
+                reading.y - target_y,
+                de00_full,
+                de00_ch,
+                r_8,
+                r_8 - in_8,
+                g_8,
+                g_8 - in_8,
+                b_8,
+                b_8 - in_8,
+                lut[0],
+                lut[1],
+                lut[2],
+            );
+        }
+        let _ = writeln!(out);
+
+        if meas.primary_ramps.iter().any(|r| !r.is_empty()) {
+            let _ = writeln!(out, "--- PER-CHANNEL R/G/B PRIMARY SUB-RAMPS ---");
+            let ch_names = ["RED  ", "GREEN", "BLUE "];
+            for c in 0..3 {
+                for &(u, ref r) in &meas.primary_ramps[c] {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:>5.1}% | {}",
+                        ch_names[c],
+                        u * 100.0,
+                        format_reading_detail(r)
+                    );
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        if !meas.verification.is_empty() {
+            let _ = writeln!(out, "--- SATURATION & COLORCHECKER VERIFICATION PATCHES ---");
+            for vp in &meas.verification {
+                let (de00, tgt_xy) =
+                    evaluate_verification_patch_de00(vp, meas, cal_gamut, cal_eotf);
+                let _ = writeln!(
+                    out,
+                    "  {:<26} | rgb=[{:.3},{:.3},{:.3}] | {} | TgtXY=({:.4},{:.4}) | ΔE00={:.2}",
+                    vp.label,
+                    vp.stimulus_rgb[0],
+                    vp.stimulus_rgb[1],
+                    vp.stimulus_rgb[2],
+                    format_reading_detail(&vp.reading),
+                    tgt_xy.0,
+                    tgt_xy.1,
+                    de00
+                );
+            }
+            let _ = writeln!(out);
+        }
+
+        let _ = writeln!(out, "--- 1D VCGT LUT SAMPLES (33 POINTS ACROSS 0..1023) ---");
+        for step in 0..=32 {
+            let v = step as f64 / 32.0;
+            let lut = vcgt.sample_rgb(v);
+            let _ = writeln!(
+                out,
+                "  step {:>2}/32 (in={:.5}): R={:.5} ({:>5}) | G={:.5} ({:>5}) | B={:.5} ({:>5})",
+                step,
+                v,
+                lut[0],
+                (lut[0] * 65535.0).round() as u16,
+                lut[1],
+                (lut[1] * 65535.0).round() as u16,
+                lut[2],
+                (lut[2] * 65535.0).round() as u16,
+            );
+        }
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- GENERATED ICC PROFILE FILES ---");
+        for p in paths {
+            let size_note = std::fs::metadata(p)
+                .map(|m| format!("{} bytes", m.len()))
+                .unwrap_or_else(|_| String::from("not found"));
+            let _ = writeln!(out, "  {} ({size_note})", p.display());
+        }
+        let _ = writeln!(out);
+    }
+
+    // 5. Host Wayland / KWin Output Diagnostics (`kscreen-doctor -o`)
+    let _ = writeln!(out, "--- HOST KWIN / KSCREEN-DOCTOR DIAGNOSTICS ---");
+    match std::process::Command::new("kscreen-doctor")
+        .arg("-o")
+        .output()
+    {
+        Ok(kout) => {
+            // Strip ANSI escape sequences for clean plain-text logs
+            let raw_text = String::from_utf8_lossy(&kout.stdout);
+            let mut clean = String::with_capacity(raw_text.len());
+            let mut chars = raw_text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\x1b' {
+                    if chars.peek() == Some(&'[') {
+                        let _ = chars.next();
+                        for c2 in chars.by_ref() {
+                            if c2.is_ascii_alphabetic() {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    clean.push(ch);
+                }
+            }
+            let _ = writeln!(out, "{}", clean.trim());
+        }
+        Err(e) => {
+            let _ = writeln!(out, "(kscreen-doctor unavailable: {e})");
+        }
+    }
+    let _ = writeln!(out);
+
+    // 6. Session Event Log
+    let _ = writeln!(out, "--- SESSION EVENT LOG ({} ENTRIES) ---", event_log.len());
+    for entry in event_log {
+        let _ = writeln!(out, "  {entry}");
+    }
+
+    out
 }
 
 /// Interval between consecutive sensor reads in Live OSD Alignment mode.
@@ -1909,9 +2348,20 @@ enum AppPhase {
 
 struct YutaniApp {
     session: Option<SpyderWorker>,
+    started_at: Instant,
+    event_log: Vec<String>,
     status_log: String,
     wayland_env_status: String,
     last_single_read: Option<XyzReading>,
+    last_calibration: Option<(
+        CalibrationMeasurements,
+        VcgtSummary,
+        Vec<PathBuf>,
+        DisplayTarget,
+        ColorGamut,
+        EotfConfig,
+        IccTrcMode,
+    )>,
     display_target: DisplayTarget,
     color_gamut: ColorGamut,
     eotf: EotfConfig,
@@ -1930,11 +2380,19 @@ struct YutaniApp {
 impl YutaniApp {
     fn new() -> Self {
         let default_display = DisplayTarget::default();
+        let now = Instant::now();
+        let wayland_env = probe_wayland_color_environment();
         let mut app = Self {
             session: None,
+            started_at: now,
+            event_log: vec![
+                format!("[+0000.00s] Yutani v{APP_VERSION} initialized"),
+                format!("[+0000.00s] Wayland/CMS: {wayland_env}"),
+            ],
             status_log: String::from("SYSTEM READY. INITIALISING INSTRUMENT LINK..."),
-            wayland_env_status: probe_wayland_color_environment(),
+            wayland_env_status: wayland_env,
             last_single_read: None,
+            last_calibration: None,
             display_target: default_display,
             color_gamut: ColorGamut::default(),
             eotf: EotfConfig::default(),
@@ -1946,13 +2404,71 @@ impl YutaniApp {
             ten_bit_frc_dither: true,
             frame_counter: 0,
             target_nits: default_display.default_target_nits(),
-            phase: AppPhase::BootSequence {
-                started_at: Instant::now(),
-            },
+            phase: AppPhase::BootSequence { started_at: now },
             theme_applied: false,
         };
         app.connect_sensor();
         app
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        let secs = self.started_at.elapsed().as_secs_f64();
+        self.event_log.push(format!("[+{secs:07.2}s] {}", msg.into()));
+    }
+
+    fn export_complete_debug_log(
+        &mut self,
+        override_cal: Option<(
+            &CalibrationMeasurements,
+            &VcgtSummary,
+            &[PathBuf],
+            DisplayTarget,
+            ColorGamut,
+            EotfConfig,
+            IccTrcMode,
+        )>,
+    ) -> Result<Option<PathBuf>, String> {
+        let default_path = default_debug_log_path(self.display_target);
+        match pick_debug_log_save_path(&default_path)? {
+            Some(chosen_path) => {
+                let fallback_cal = self.last_calibration.as_ref().map(|c| {
+                    (
+                        &c.0,
+                        &c.1,
+                        c.2.as_slice(),
+                        c.3,
+                        c.4,
+                        c.5,
+                        c.6,
+                    )
+                });
+                let cal_data = override_cal.or(fallback_cal);
+                let content = build_complete_debug_log(
+                    self.session.as_ref(),
+                    &self.wayland_env_status,
+                    &self.status_log,
+                    self.display_target,
+                    self.color_gamut,
+                    self.eotf,
+                    self.icc_trc_mode,
+                    self.patch_preset,
+                    self.oled_windowed_apl,
+                    self.apply_panel_ccmx,
+                    self.dark_patch_averaging,
+                    self.ten_bit_frc_dither,
+                    self.target_nits,
+                    self.last_single_read.as_ref(),
+                    cal_data,
+                    &self.event_log,
+                );
+                let saved = write_debug_log_file(&chosen_path, &content)?;
+                let msg = format!("EXPORTED DEBUG LOG -> {}", saved.display());
+                self.status_log = msg.clone();
+                self.push_log(msg);
+                Ok(Some(saved))
+            }
+            None => Ok(None),
+        }
     }
 
     fn connect_sensor(&mut self) {
@@ -1968,10 +2484,12 @@ impl YutaniApp {
                     s.serial_number,
                     s.integration_ms
                 );
+                self.push_log(self.status_log.clone());
                 self.session = Some(s);
             }
             Err(e) => {
                 self.status_log = format!("OFFLINE: {e:#}");
+                self.push_log(self.status_log.clone());
                 self.session = None;
             }
         }
@@ -2054,6 +2572,25 @@ impl YutaniApp {
                     "CALIBRATION COMPLETE // SAVED {} ICC PROFILE(S) WITH 3x1024 VCGT",
                     saved_paths.len()
                 );
+                self.push_log(format!(
+                    "Calibration finished: {} [{}] ({} // {}) Lw={:.2} Lb={:.4} Nativeγ={:.2}",
+                    self.display_target.short_code(),
+                    self.color_gamut.short_code(),
+                    self.eotf.display_label(),
+                    self.icc_trc_mode.display_label(),
+                    measurements.white.y,
+                    measurements.black.y,
+                    vcgt_summary.measured_midtone_gamma,
+                ));
+                self.last_calibration = Some((
+                    measurements.clone(),
+                    vcgt_summary.clone(),
+                    saved_paths.clone(),
+                    self.display_target,
+                    self.color_gamut,
+                    self.eotf,
+                    self.icc_trc_mode,
+                ));
                 let custom_save_path = saved_paths
                     .first()
                     .map(|p| default_icc_export_path(p))
@@ -2069,6 +2606,7 @@ impl YutaniApp {
             }
             Err(e) => {
                 self.status_log = format!("ICC GENERATION ERROR: {e:#}");
+                self.push_log(self.status_log.clone());
                 self.phase = AppPhase::Dashboard;
             }
         }
@@ -2130,18 +2668,26 @@ impl eframe::App for YutaniApp {
             }
 
             AppPhase::Dashboard => {
+                let mut trigger_export_log_dash = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("YUTANI WAYLAND // COLORIMETRY SUBSYSTEM");
+                        ui.heading(format!(
+                            "YUTANI WAYLAND v{APP_VERSION} // COLORIMETRY SUBSYSTEM"
+                        ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(" [ REPLAY BOOT ] ").clicked() {
                                 self.phase = AppPhase::BootSequence {
                                     started_at: Instant::now(),
                                 };
                             }
+                            if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
+                                trigger_export_log_dash = true;
+                            }
                         });
                     });
-                    ui.label("YUTANI DISPLAY PROFILER // BUILDING BETTER COLORS");
+                    ui.label(format!(
+                        "YUTANI DISPLAY PROFILER v{APP_VERSION} // BUILDING BETTER COLORS"
+                    ));
                     ui.separator();
 
                     ui.add_space(4.0);
@@ -2344,20 +2890,30 @@ impl eframe::App for YutaniApp {
                         }
                         if ui.button(" [ PROBE WAYLAND / COLORD ] ").clicked() {
                             self.wayland_env_status = probe_wayland_color_environment();
+                            self.push_log(format!("Wayland/CMS Probe: {}", self.wayland_env_status));
+                        }
+                        if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
+                            trigger_export_log_dash = true;
                         }
 
                         if self.session.is_some() {
                             if ui.button(" [ ZERO DARK OFFSET (CAP ON) ] ").clicked() {
-                                if let Some(s) = &mut self.session {
-                                    match s.calibrate_black_sync() {
+                                let bcal_res = self
+                                    .session
+                                    .as_mut()
+                                    .map(|s| s.calibrate_black_sync());
+                                if let Some(res) = bcal_res {
+                                    match res {
                                         Ok(bcal) => {
                                             self.status_log = format!(
                                                 "DARK OFFSET ZEROED: bcal = [{:.2}, {:.2}, {:.2}] counts",
                                                 bcal[0], bcal[1], bcal[2]
                                             );
+                                            self.push_log(self.status_log.clone());
                                         }
                                         Err(e) => {
                                             self.status_log = format!("DARK ZERO FAILED: {e}");
+                                            self.push_log(self.status_log.clone());
                                         }
                                     }
                                 }
@@ -2404,9 +2960,16 @@ impl eframe::App for YutaniApp {
                     });
 
                     // Poll non-blocking single read if in flight on Dashboard
-                    if let Some(s) = &mut self.session {
+                    let dash_poll = if let Some(s) = &mut self.session {
                         s.drain_stale();
-                        if let Some(res) = s.poll_measure() {
+                        let res = s.poll_measure();
+                        let still_busy = s.is_busy();
+                        Some((res, still_busy))
+                    } else {
+                        None
+                    };
+                    if let Some((res, still_busy)) = dash_poll {
+                        if let Some(res) = res {
                             match res {
                                 Ok(raw_r) => {
                                     let r = if current_ccmx {
@@ -2419,13 +2982,18 @@ impl eframe::App for YutaniApp {
                                         "READ OK ({}x avg): {:.3} cd/m² (x={:.4}, y={:.4}) raw={:?}",
                                         r.sample_count, lum, x, y, r.raw_counts
                                     );
+                                    self.push_log(format!(
+                                        "Single Read: {}",
+                                        format_reading_detail(&r)
+                                    ));
                                     self.last_single_read = Some(r);
                                 }
                                 Err(e) => {
                                     self.status_log = format!("READ FAILED: {e}");
+                                    self.push_log(self.status_log.clone());
                                 }
                             }
-                        } else if s.is_busy() {
+                        } else if still_busy {
                             ctx.request_repaint_after(Duration::from_millis(16));
                         }
                     }
@@ -2461,6 +3029,13 @@ impl eframe::App for YutaniApp {
                         ));
                     }
                 });
+
+                if trigger_export_log_dash {
+                    if let Err(err) = self.export_complete_debug_log(None) {
+                        self.status_log = format!("DEBUG LOG EXPORT ERROR: {err}");
+                        self.push_log(self.status_log.clone());
+                    }
+                }
             }
 
             AppPhase::PlacementReticle => {
@@ -2946,9 +3521,12 @@ impl eframe::App for YutaniApp {
                 let mut trigger_install = false;
                 let mut trigger_browse_save = false;
                 let mut trigger_save_custom = false;
+                let mut trigger_export_log = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.heading("YUTANI WAYLAND // CALIBRATION TELEMETRY REPORT");
+                        ui.heading(format!(
+                            "YUTANI WAYLAND v{APP_VERSION} // CALIBRATION TELEMETRY REPORT"
+                        ));
                         ui.separator();
 
                         let lw = measurements.white.y;
@@ -3237,12 +3815,70 @@ impl eframe::App for YutaniApp {
                             {
                                 trigger_browse_save = true;
                             }
+                            if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
+                                trigger_export_log = true;
+                            }
                             if ui.button(" [ RETURN TO YUTANI CONSOLE ] ").clicked() {
                                 back_to_dash = true;
                             }
                         });
                     });
                 });
+
+                if trigger_export_log {
+                    let default_log = default_debug_log_path(current_display);
+                    match pick_debug_log_save_path(&default_log) {
+                        Ok(Some(chosen_path)) => {
+                            let content = build_complete_debug_log(
+                                self.session.as_ref(),
+                                &self.wayland_env_status,
+                                &self.status_log,
+                                self.display_target,
+                                self.color_gamut,
+                                self.eotf,
+                                self.icc_trc_mode,
+                                self.patch_preset,
+                                self.oled_windowed_apl,
+                                self.apply_panel_ccmx,
+                                self.dark_patch_averaging,
+                                self.ten_bit_frc_dither,
+                                self.target_nits,
+                                self.last_single_read.as_ref(),
+                                Some((
+                                    measurements,
+                                    vcgt_summary,
+                                    saved_paths.as_slice(),
+                                    current_display,
+                                    current_gamut,
+                                    current_eotf,
+                                    current_trc_mode,
+                                )),
+                                &self.event_log,
+                            );
+                            match write_debug_log_file(&chosen_path, &content) {
+                                Ok(final_dest) => {
+                                    let msg = format!(
+                                        "EXPORTED DEBUG LOG -> {}",
+                                        final_dest.display()
+                                    );
+                                    self.status_log = msg.clone();
+                                    let secs = self.started_at.elapsed().as_secs_f64();
+                                    self.event_log.push(format!("[+{secs:07.2}s] {msg}"));
+                                    *export_status = Some(msg);
+                                }
+                                Err(err) => {
+                                    let msg = format!("DEBUG LOG EXPORT ERROR: {err}");
+                                    self.status_log = msg.clone();
+                                    *export_status = Some(msg);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            *export_status = Some(format!("DEBUG LOG EXPORT ERROR: {err}"));
+                        }
+                    }
+                }
 
                 if trigger_browse_save {
                     if let Some(first_path) = saved_paths.first().cloned() {
