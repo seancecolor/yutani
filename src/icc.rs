@@ -236,18 +236,67 @@ impl EotfConfig {
     pub fn filename_for(self, target: DisplayTarget, gamut: ColorGamut) -> String {
         let model = target.short_code();
         let g_code = gamut.short_code();
+        let date = current_date_stamp();
         match self {
             Self::Bt1886 { gamma } => {
                 if (gamma - 2.4).abs() < 0.005 {
-                    format!("Yutani_{model}_{g_code}_BT1886.icc")
+                    format!("Yutani_{model}_{g_code}_BT1886_{date}.icc")
                 } else {
-                    format!("Yutani_{model}_{g_code}_BT1886_G{gamma:.2}.icc")
+                    format!("Yutani_{model}_{g_code}_BT1886_G{gamma:.2}_{date}.icc")
                 }
             }
-            Self::PurePower { gamma } => format!("Yutani_{model}_{g_code}_Gamma_{gamma:.2}.icc"),
-            Self::Srgb => format!("Yutani_{model}_{g_code}_sRGB.icc"),
+            Self::PurePower { gamma } => {
+                format!("Yutani_{model}_{g_code}_Gamma_{gamma:.2}_{date}.icc")
+            }
+            Self::Srgb => format!("Yutani_{model}_{g_code}_sRGB_{date}.icc"),
         }
     }
+}
+
+/// Return the local calendar date as `YYYY-MM-DD` (cached for 60 seconds so GUI frames never
+/// spawn subprocesses per frame), falling back to a UTC epoch calculation if `date` is unavailable.
+pub fn current_date_stamp() -> String {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+        std::sync::Mutex::new(None);
+
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed().as_secs() < 60 {
+                return cached.clone();
+            }
+        }
+    }
+
+    let stamp = std::process::Command::new("date")
+        .arg("+%Y-%m-%d")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+        .unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let days = (secs / 86_400) as i64;
+            let z = days + 719_468;
+            let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = (yoe as i64) + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = y + if m <= 2 { 1 } else { 0 };
+            format!("{year:04}-{m:02}-{d:02}")
+        });
+
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), stamp.clone()));
+    }
+    stamp
 }
 
 /// A measured saturation sweep or ColorChecker verification patch.
@@ -1226,20 +1275,23 @@ fn attach_metadata_and_vcgt(
     refinement_pass: u32,
 ) {
     let mut desc = MLU::new(1);
+    let date = current_date_stamp();
     let desc_text = if refinement_pass > 1 {
         format!(
-            "Yutani {} [{}] - {} (Pass {})",
+            "Yutani {} [{}] - {} [{} // Pass {}]",
             display.full_name(),
             gamut.short_code(),
             eotf.display_label(),
+            date,
             refinement_pass
         )
     } else {
         format!(
-            "Yutani {} [{}] - {}",
+            "Yutani {} [{}] - {} [{}]",
             display.full_name(),
             gamut.short_code(),
-            eotf.display_label()
+            eotf.display_label(),
+            date
         )
     };
     desc.set_text(&desc_text, Locale::none());
