@@ -11,7 +11,7 @@ Recommends:     colord
 %description
 Yutani is a standalone, Wayland-native monitor calibration and 3x1024 VCGT ICC
 profiling tool written in Rust for Linux. It drives USB/HID colorimeters
-directly over libusb with no ArgyllCMS or X11 dependencies, and includes 24
+directly over libusb with built-in Rust drivers on Wayland, and includes 24
 built-in colorist display presets, Linux DRM EDID monitor auto-detection, live
 OSD whitepoint alignment, CIEDE2000 post-ICC verification, and closed-loop
 multi-pass VCGT refinement.

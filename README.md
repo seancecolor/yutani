@@ -6,7 +6,9 @@
 
 <p align="center">
   <strong>A Wayland-native display profiler &amp; 3&times;1024 VCGT ICC generator in Rust.</strong><br/>
-  <em>Building Better Colors.</em>
+  <em>Building Better Colors.</em><br/>
+  <a href="https://yutanisite-production.up.railway.app"><strong>Website &amp; Downloads</strong></a> &middot;
+  <a href="https://github.com/seancecolor/yutani/releases/latest"><strong>Latest Release (v1.1.0)</strong></a>
 </p>
 
 <p align="center">
@@ -18,7 +20,7 @@
 
 ---
 
-**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives USB colorimeters directly via `libusb`—with no ArgyllCMS or X11 dependencies—combining Yutani's hardware-verified native Datacolor SpyderX/SpyderX2/SpyderPro (2024) driver with multi-vendor colorimeter drivers from [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs), and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
+**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives USB colorimeters directly via `libusb` as a self-contained Rust binary with built-in USB drivers—combining Yutani's hardware-verified native Datacolor SpyderX/SpyderX2/SpyderPro (2024) driver with multi-vendor colorimeter drivers from [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs)—and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
 
 ## Features
 
@@ -281,7 +283,7 @@ yutani/
 │   └── protocol-notes.md           # SpyderX / SpyderX2 / SpyderPro USB protocol documentation
 ├── src/
 │   ├── main.rs                     # CLI entry point (clap) and GUI dispatch
-│   ├── gui.rs                      # MU-TH-UR 6000 egui/wgpu UI, FRC patch renderer, graphs & workflows
+│   ├── gui.rs                      # Retro CRT amber egui/wgpu UI, FRC patch renderer, graphs & workflows
 │   ├── icc.rs                      # BT.1886/EOTF math, PCHIP 3x1024 VCGT solver, CIEDE2000 & lcms2 writer
 │   └── driver/
 │       ├── mod.rs                  # Multi-vendor instrument registry and USB/HID detection

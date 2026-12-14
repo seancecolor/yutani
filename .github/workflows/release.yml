@@ -182,8 +182,8 @@ jobs:
           Recommends: colord, libwayland-client0, libxkbcommon0
           Homepage: https://github.com/seancecolor/yutani
           Description: Wayland-native display profiler and 3x1024 VCGT ICC generator
-           Yutani drives USB/HID colorimeters directly over libusb with no ArgyllCMS
-           or X11 dependencies, providing 24 built-in colorist display presets,
+           Yutani drives USB/HID colorimeters directly over libusb with built-in
+           Rust drivers on Wayland, providing 24 built-in colorist display presets,
            Linux DRM EDID auto-detection, live OSD alignment, CIEDE2000 verification,
            and closed-loop multi-pass VCGT refinement.
           EOF
