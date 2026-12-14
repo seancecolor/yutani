@@ -28,14 +28,19 @@ enum Command {
         #[arg(long)]
         device: Option<String>,
     },
+    /// List all built-in display presets and connected DRM EDID monitors
+    Displays,
     /// Take a spot measurement and generate a baseline ICC profile
     Calibrate {
         /// Optional colorimeter key (defaults to first detected instrument)
         #[arg(long)]
         device: Option<String>,
-        /// Display model target (pa32ucdm, pa279crv, mq16ahe)
+        /// Display preset key (run `yutani displays` to list all 24 presets)
         #[arg(short, long, default_value = "pa32ucdm")]
         display: String,
+        /// Optional custom monitor name for ICC filename and description tag
+        #[arg(long)]
+        name: Option<String>,
         /// Target color gamut space (rec709, p3, native)
         #[arg(long, default_value = "rec709")]
         gamut: String,
@@ -77,9 +82,54 @@ fn main() -> Result<()> {
         match cmd {
             Command::Detect { all } => driver::detect(all)?,
             Command::Probe { device } => driver::ColorimeterSession::probe(device.as_deref())?,
+            Command::Displays => {
+                println!(
+                    "Yutani {} — built-in display presets ({} total)\n",
+                    env!("CARGO_PKG_VERSION"),
+                    icc::DisplayTarget::ALL.len()
+                );
+                let mut last_cat = "";
+                for &target in icc::DisplayTarget::ALL {
+                    let cat = target.category();
+                    if cat != last_cat {
+                        if !last_cat.is_empty() {
+                            println!();
+                        }
+                        println!("  [{cat}]");
+                        last_cat = cat;
+                    }
+                    println!(
+                        "    {:<18} {:<36} ({:.0} cd/m², APL={})",
+                        target.cli_key(),
+                        target.full_name(),
+                        target.default_target_nits(),
+                        if target.is_oled() { "10%" } else { "off" }
+                    );
+                }
+                let edid_monitors = icc::detect_connected_edid_monitors();
+                println!();
+                if edid_monitors.is_empty() {
+                    println!("Connected DRM EDID monitors: none detected in /sys/class/drm");
+                } else {
+                    println!("Connected DRM EDID monitors:");
+                    for mon in edid_monitors {
+                        let matched = mon
+                            .matched_preset
+                            .map(|p| format!(" -> preset `{}`", p.cli_key()))
+                            .unwrap_or_else(|| {
+                                String::from(" (use a generic-* preset + --name)")
+                            });
+                        println!(
+                            "  • {} : {} [{}]{}",
+                            mon.connector, mon.model_name, mon.manufacturer_id, matched
+                        );
+                    }
+                }
+            }
             Command::Calibrate {
                 device,
                 display,
+                name,
                 gamut,
                 gamma,
                 pure_power,
@@ -95,9 +145,10 @@ fn main() -> Result<()> {
                 } else {
                     icc::EotfConfig::Bt1886 { gamma }
                 };
+                let display_label = target_display.effective_full_name(name.as_deref());
                 println!(
                     "Starting CLI spot measurement & profile generation for {} [{}] ({})...",
-                    target_display.full_name(),
+                    display_label,
                     target_gamut.display_label(),
                     eotf.display_label()
                 );
@@ -138,6 +189,7 @@ fn main() -> Result<()> {
                         };
                         icc::generate_bt1886_profile_with_eotf(
                             target_display,
+                            name.as_deref(),
                             target_gamut,
                             white_lum,
                             target_display.fallback_black_nits(),
@@ -147,10 +199,11 @@ fn main() -> Result<()> {
                     Err(e) => {
                         println!(
                             "Sensor unavailable ({e:#}); generating baseline profile for {}...",
-                            target_display.full_name()
+                            display_label
                         );
                         icc::generate_bt1886_profile_with_eotf(
                             target_display,
+                            name.as_deref(),
                             target_gamut,
                             target_display.default_target_nits(),
                             target_display.fallback_black_nits(),

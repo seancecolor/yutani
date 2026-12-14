@@ -6,10 +6,11 @@ use eframe::egui;
 
 use crate::driver::{ColorimeterWorker, XyzReading};
 use crate::icc::{
-    bt1886_params, ciede2000, compute_vcgt_tables, eotf_target_luminance,
-    evaluate_grayscale_de00, evaluate_verification_patch_de00, generate_profile_from_measurements,
-    refine_profile_from_verification, sanitize_black_xyz, xyz_to_lab, CalibrationMeasurements,
-    ColorGamut, DisplayTarget, EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
+    bt1886_params, ciede2000, compute_vcgt_tables, detect_connected_edid_monitors,
+    eotf_target_luminance, evaluate_grayscale_de00, evaluate_verification_patch_de00,
+    generate_profile_from_measurements, refine_profile_from_verification, sanitize_black_xyz,
+    xyz_to_lab, CalibrationMeasurements, ColorGamut, DetectedEdidMonitor, DisplayTarget,
+    EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
 };
 
 /// Package version from `Cargo.toml`, displayed on the main console and embedded in debug logs.
@@ -963,6 +964,7 @@ fn probe_wayland_color_environment() -> (String, Option<Option<String>>) {
 fn install_and_register_icc_profile(
     profile_path: &std::path::Path,
     display: DisplayTarget,
+    custom_name: Option<&str>,
 ) -> Result<String, String> {
     let file_name = profile_path
         .file_name()
@@ -997,7 +999,7 @@ fn install_and_register_icc_profile(
     Ok(format!(
         "INSTALLED {} FOR {} -> {} ({})",
         file_name.to_string_lossy(),
-        display.short_code().to_ascii_uppercase(),
+        display.effective_short_code(custom_name).to_ascii_uppercase(),
         dest_xdg.display(),
         colormgr_note
     ))
@@ -1128,11 +1130,11 @@ fn save_icc_profile_copy(
 }
 
 /// Build the default destination path for exporting a complete Yutani diagnostic `.txt` log.
-fn default_debug_log_path(display: DisplayTarget) -> String {
+fn default_debug_log_path(display: DisplayTarget, custom_name: Option<&str>) -> String {
     let fname = format!(
         "Yutani_v{}_{}_debug_log.txt",
         APP_VERSION,
-        display.short_code()
+        display.effective_short_code(custom_name)
     );
     if let Ok(home) = std::env::var("HOME") {
         let home_dir = PathBuf::from(&home);
@@ -1238,6 +1240,7 @@ fn build_complete_debug_log(
     wayland_env_status: &str,
     status_log: &str,
     display_target: DisplayTarget,
+    custom_display_name: Option<&str>,
     color_gamut: ColorGamut,
     eotf: EotfConfig,
     icc_trc_mode: IccTrcMode,
@@ -1296,7 +1299,7 @@ fn build_complete_debug_log(
     let _ = writeln!(
         out,
         "Display Target      : {} ({})",
-        display_target.full_name(),
+        display_target.effective_full_name(custom_display_name),
         display_target.panel_spec()
     );
     let _ = writeln!(out, "Color Gamut         : {}", color_gamut.display_label());
@@ -2568,6 +2571,7 @@ struct CalibratedProfileState {
     base_measurements: CalibrationMeasurements,
     vcgt_summary: VcgtSummary,
     display: DisplayTarget,
+    custom_name: Option<String>,
     gamut: ColorGamut,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
@@ -2594,6 +2598,9 @@ struct YutaniApp {
     )>,
     last_calibrated_profile: Option<CalibratedProfileState>,
     display_target: DisplayTarget,
+    custom_display_name: String,
+    detected_edid_monitors: Vec<DetectedEdidMonitor>,
+    edid_cycle_idx: usize,
     color_gamut: ColorGamut,
     eotf: EotfConfig,
     icc_trc_mode: IccTrcMode,
@@ -2628,6 +2635,9 @@ impl YutaniApp {
             last_calibration: None,
             last_calibrated_profile: None,
             display_target: default_display,
+            custom_display_name: String::new(),
+            detected_edid_monitors: detect_connected_edid_monitors(),
+            edid_cycle_idx: 0,
             color_gamut: ColorGamut::default(),
             eotf: EotfConfig::default(),
             icc_trc_mode: IccTrcMode::default(),
@@ -2657,6 +2667,54 @@ impl YutaniApp {
         self.kwin_active_icc = kwin_icc;
     }
 
+    fn active_custom_name(&self) -> Option<&str> {
+        let trimmed = self.custom_display_name.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    fn detect_and_apply_edid_monitor(&mut self) {
+        self.detected_edid_monitors = detect_connected_edid_monitors();
+        if self.detected_edid_monitors.is_empty() {
+            self.status_log =
+                String::from("EDID SCAN: No readable DRM monitor EDID descriptors found in /sys/class/drm");
+            self.push_log(self.status_log.clone());
+            return;
+        }
+        let idx = self.edid_cycle_idx % self.detected_edid_monitors.len();
+        self.edid_cycle_idx = idx + 1;
+        let mon = self.detected_edid_monitors[idx].clone();
+        if let Some(preset) = mon.matched_preset {
+            self.display_target = preset;
+            self.target_nits = preset.default_target_nits();
+            self.oled_windowed_apl = preset.is_oled();
+            self.custom_display_name.clear();
+            self.status_log = format!(
+                "EDID MATCHED [{}/{} on {}]: {} ({}) -> preset {}",
+                idx + 1,
+                self.detected_edid_monitors.len(),
+                mon.connector,
+                mon.model_name,
+                mon.manufacturer_id,
+                preset.full_name()
+            );
+        } else {
+            self.custom_display_name = mon.model_name.clone();
+            self.status_log = format!(
+                "EDID DETECTED [{}/{} on {}]: {} ({}) — custom name filled; pick matching panel-tech preset",
+                idx + 1,
+                self.detected_edid_monitors.len(),
+                mon.connector,
+                mon.model_name,
+                mon.manufacturer_id
+            );
+        }
+        self.push_log(self.status_log.clone());
+    }
+
     fn export_complete_debug_log(
         &mut self,
         override_cal: Option<(
@@ -2670,7 +2728,8 @@ impl YutaniApp {
             RunMode,
         )>,
     ) -> Result<Option<PathBuf>, String> {
-        let default_path = default_debug_log_path(self.display_target);
+        let custom_opt = self.active_custom_name().map(str::to_string);
+        let default_path = default_debug_log_path(self.display_target, custom_opt.as_deref());
         match pick_debug_log_save_path(&default_path)? {
             Some(chosen_path) => {
                 let fallback_cal = self.last_calibration.as_ref().map(|c| {
@@ -2691,6 +2750,7 @@ impl YutaniApp {
                     &self.wayland_env_status,
                     &self.status_log,
                     self.display_target,
+                    custom_opt.as_deref(),
                     self.color_gamut,
                     self.eotf,
                     self.icc_trc_mode,
@@ -2864,9 +2924,11 @@ impl YutaniApp {
             return;
         }
 
+        let custom_opt = self.active_custom_name().map(str::to_string);
         match generate_profile_from_measurements(
             &measurements,
             self.display_target,
+            custom_opt.as_deref(),
             self.color_gamut,
             self.eotf,
             self.icc_trc_mode,
@@ -2878,7 +2940,7 @@ impl YutaniApp {
                 );
                 self.push_log(format!(
                     "Calibration finished: {} [{}] ({} // {}) Lw={:.2} Lb={:.4} Nativeγ={:.2}",
-                    self.display_target.short_code(),
+                    self.display_target.effective_short_code(custom_opt.as_deref()),
                     self.color_gamut.short_code(),
                     self.eotf.display_label(),
                     self.icc_trc_mode.display_label(),
@@ -2900,6 +2962,7 @@ impl YutaniApp {
                     base_measurements: measurements.clone(),
                     vcgt_summary: vcgt_summary.clone(),
                     display: self.display_target,
+                    custom_name: custom_opt.clone(),
                     gamut: self.color_gamut,
                     eotf: self.eotf,
                     trc_mode: self.icc_trc_mode,
@@ -3012,15 +3075,62 @@ impl eframe::App for YutaniApp {
                     ui.separator();
 
                     ui.add_space(4.0);
-                    ui.label("SELECT DISPLAY TARGET:");
+                    ui.label("SELECT DISPLAY PRESET & MONITOR NAME:");
                     ui.horizontal_wrapped(|ui| {
-                        for target in DisplayTarget::ALL {
-                            let is_sel = self.display_target == target;
-                            if ui.selectable_label(is_sel, target.button_label()).clicked() {
-                                self.display_target = target;
-                                self.target_nits = target.default_target_nits();
-                                self.oled_windowed_apl = target.is_oled();
-                            }
+                        let selected_label = self.display_target.button_label();
+                        egui::ComboBox::from_id_source("display_target_combo")
+                            .width(340.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                let mut last_cat = "";
+                                for &target in DisplayTarget::ALL {
+                                    let cat = target.category();
+                                    if cat != last_cat {
+                                        if !last_cat.is_empty() {
+                                            ui.separator();
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("── {cat} ──"))
+                                                .small()
+                                                .strong(),
+                                        );
+                                        last_cat = cat;
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.display_target,
+                                            target,
+                                            target.button_label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.target_nits = target.default_target_nits();
+                                        self.oled_windowed_apl = target.is_oled();
+                                    }
+                                }
+                            });
+
+                        ui.label("CUSTOM NAME:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_display_name)
+                                .desired_width(200.0)
+                                .hint_text("Optional (e.g. MSI MPG 321URX)"),
+                        );
+                        let edid_btn = if self.detected_edid_monitors.len() > 1 {
+                            format!(
+                                " [ DETECT EDID ({}) ] ",
+                                self.detected_edid_monitors.len()
+                            )
+                        } else {
+                            String::from(" [ DETECT EDID ] ")
+                        };
+                        if ui.button(edid_btn).clicked() {
+                            self.detect_and_apply_edid_monitor();
+                        }
+                        if !self.custom_display_name.is_empty()
+                            && ui.button(" [ CLEAR ] ").clicked()
+                        {
+                            self.custom_display_name.clear();
                         }
                     });
 
@@ -3067,16 +3177,22 @@ impl eframe::App for YutaniApp {
                     });
 
                     ui.add_space(6.0);
+                    let custom_name_opt = self.active_custom_name().map(str::to_string);
                     ui.label(format!(
                         "DISPLAY TARGET : {} — {}",
-                        self.display_target.full_name(),
+                        self.display_target
+                            .effective_full_name(custom_name_opt.as_deref()),
                         self.display_target.panel_spec()
                     ));
                     ui.label(format!("COLOR GAMUT    : {}", self.color_gamut.display_label()));
                     ui.label(format!("TARGET EOTF    : {}", self.eotf.display_label()));
                     ui.label(format!(
                         "OUTPUT PROFILE : {}",
-                        self.eotf.filename_for(self.display_target, self.color_gamut)
+                        self.eotf.filename_for_named(
+                            self.display_target,
+                            custom_name_opt.as_deref(),
+                            self.color_gamut
+                        )
                     ));
                     ui.label("TARGET WHITE   : CIE D65 (x = 0.3127, y = 0.3290)");
                     ui.label(format!("WAYLAND / CMS  : {}", self.wayland_env_status));
@@ -4352,8 +4468,17 @@ impl eframe::App for YutaniApp {
                     });
                 });
 
+                let custom_name_opt = {
+                    let t = self.custom_display_name.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                };
                 if trigger_export_log {
-                    let default_log = default_debug_log_path(current_display);
+                    let default_log =
+                        default_debug_log_path(current_display, custom_name_opt.as_deref());
                     match pick_debug_log_save_path(&default_log) {
                         Ok(Some(chosen_path)) => {
                             let content = build_complete_debug_log(
@@ -4361,6 +4486,7 @@ impl eframe::App for YutaniApp {
                                 &self.wayland_env_status,
                                 &self.status_log,
                                 self.display_target,
+                                custom_name_opt.as_deref(),
                                 self.color_gamut,
                                 self.eotf,
                                 self.icc_trc_mode,
@@ -4466,7 +4592,11 @@ impl eframe::App for YutaniApp {
 
                 if trigger_install {
                     if let Some(first_path) = saved_paths.first() {
-                        match install_and_register_icc_profile(first_path, current_display) {
+                        match install_and_register_icc_profile(
+                            first_path,
+                            current_display,
+                            custom_name_opt.as_deref(),
+                        ) {
                             Ok(msg) => {
                                 self.status_log = msg.clone();
                                 *install_status = Some(msg);
@@ -4487,6 +4617,7 @@ impl eframe::App for YutaniApp {
                             &base.vcgt_summary,
                             measurements,
                             base.display,
+                            base.custom_name.as_deref(),
                             base.gamut,
                             base.eotf,
                             base.trc_mode,
@@ -4504,6 +4635,7 @@ impl eframe::App for YutaniApp {
                                     base_measurements: base.base_measurements.clone(),
                                     vcgt_summary: refined_vcgt.clone(),
                                     display: base.display,
+                                    custom_name: base.custom_name.clone(),
                                     gamut: base.gamut,
                                     eotf: base.eotf,
                                     trc_mode: base.trc_mode,

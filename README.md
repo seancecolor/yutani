@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.6-FFB428?style=flat-square&labelColor=0E0C08" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.1.0-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-5AEBB8?style=flat-square&labelColor=0E0C08" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%2F%20Wayland-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="Language" src="https://img.shields.io/badge/rust-2021-F54B40?style=flat-square&labelColor=0E0C08" />
@@ -84,15 +84,36 @@
 > - **i1Display Pro / Calibrite (`i1d3`) caveat:** Upstream `colorimeter-driver` does not yet implement the OEM challenge-response unlock sequence, so retail units that power up locked will report `LOCKED` until upstream adds unlock support.
 > - Built-in panel CCMX matrices are tuned for SpyderX-family sensors and are automatically disabled for other meters in CLI mode (and off by default in GUI mode).
 
-### Built-in Display Presets
+### Built-in Display Presets (24 Presets + EDID Auto-Detect &amp; Custom Names)
 
-Any monitor can be calibrated with Yutani; the built-in display targets configure profile naming, default target luminance, OLED windowed APL behavior, fallback black levels, and optional panel CCMX matrices:
+Any monitor can be calibrated with Yutani. The built-in presets configure default target luminance, OLED 10% windowed APL behavior, fallback black floors, and optional SpyderX-family panel-tech CCMX matrices. Use **`[ DETECT EDID ]`** in the GUI (or enter a **Custom Name** / CLI `--name`) to tag ICC profiles with your exact monitor model:
 
-| CLI Key | Display Model | Panel Type | Default Target | Windowed APL |
-| :--- | :--- | :--- | :---: | :---: |
-| `pa32ucdm` | ASUS ProArt PA32UCDM | 31.5" 4K UHD QD-OLED (240 Hz) | 100 cd/m&sup2; | Enabled |
-| `pa279crv` | ASUS ProArt PA279CRV | 27.0" 4K UHD IPS LED (60 Hz) | 120 cd/m&sup2; | Disabled |
-| `mq16ahe` | ASUS ZenScreen MQ16AHE | 15.6" FHD Portable OLED (60 Hz) | 100 cd/m&sup2; | Enabled |
+| Category | CLI Key | Display / Panel Preset | Panel Tech | Default Target | Windowed APL |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+| **ASUS** | `pa32ucdm` | ASUS ProArt PA32UCDM | QD-OLED | 100 cd/m&sup2; | Enabled |
+| **ASUS** | `pa32ucg` | ASUS ProArt PA32UCG / PA32UCX | Mini-LED QDEF | 100 cd/m&sup2; | Disabled |
+| **ASUS** | `pa279crv` | ASUS ProArt PA279CRV | PFS W-LED IPS | 120 cd/m&sup2; | Disabled |
+| **ASUS** | `mq16ahe` | ASUS ZenScreen MQ16AHE | RGB OLED | 100 cd/m&sup2; | Enabled |
+| **Flanders Scientific** | `xmp310` | Flanders Scientific XMP310 | QD-OLED | 100 cd/m&sup2; | Enabled |
+| **Flanders Scientific** | `dm242` | Flanders Scientific DM241 / DM242 | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
+| **Flanders Scientific** | `dm220` | Flanders Scientific DM220 | RGB OLED | 100 cd/m&sup2; | Enabled |
+| **LG** | `lg-oled` | LG OLED C2 / C3 / C4 / G4 | WOLED | 100 cd/m&sup2; | Enabled |
+| **LG** | `32ep950` | LG UltraFine 32EP950 | RGB OLED (JOLED) | 100 cd/m&sup2; | Enabled |
+| **Sony** | `bvm-hx310` | Sony BVM-HX310 / HX3110 | Dual-Layer LCD | 100 cd/m&sup2; | Disabled |
+| **Sony** | `pvm-x2400` | Sony PVM-X2400 | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
+| **EIZO** | `cg319x` | EIZO ColorEdge CG319X / CG3100X | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
+| **EIZO** | `cg2700x` | EIZO ColorEdge CG2700X / CS2740 | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
+| **Apple** | `xdr` | Apple Pro Display XDR | Mini-LED QDEF | 100 cd/m&sup2; | Disabled |
+| **Apple** | `studio-display` | Apple Studio Display | PFS W-LED IPS | 120 cd/m&sup2; | Disabled |
+| **Dell** | `up3221q` | Dell UltraSharp UP3221Q | Mini-LED QDEF | 100 cd/m&sup2; | Disabled |
+| **Dell** | `u3223qe` | Dell UltraSharp U2723QE / U3223QE | IPS Black (~2000:1) | 120 cd/m&sup2; | Disabled |
+| **BenQ** | `sw272u` | BenQ PhotoVue SW272U / PD3220U | PFS W-LED IPS | 120 cd/m&sup2; | Disabled |
+| **Generic** | `generic-qdoled` | Generic QD-OLED Display | QD-OLED | 100 cd/m&sup2; | Enabled |
+| **Generic** | `generic-woled` | Generic WOLED Display | WOLED | 100 cd/m&sup2; | Enabled |
+| **Generic** | `generic-oled` | Generic RGB OLED Display | RGB OLED | 100 cd/m&sup2; | Enabled |
+| **Generic** | `generic-wide-ips` | Generic Wide-Gamut IPS (PFS/KSF) | PFS W-LED IPS | 120 cd/m&sup2; | Disabled |
+| **Generic** | `generic-miniled` | Generic Mini-LED / QDEF LCD | Mini-LED QDEF | 100 cd/m&sup2; | Disabled |
+| **Generic** | `generic-ips` | Generic Standard W-LED IPS | Standard W-LED IPS | 120 cd/m&sup2; | Disabled |
 
 ---
 
@@ -190,6 +211,9 @@ Yutani also provides diagnostic and spot-profiling subcommands:
 yutani detect
 yutani detect --all
 
+# List all 24 built-in display presets and connected DRM EDID monitors
+yutani displays
+
 # Probe the connected colorimeter (full hex dump on SpyderX-family; metadata + sample on others)
 yutani probe
 yutani probe --device colorhug
@@ -200,8 +224,11 @@ yutani calibrate \
   --gamut rec709 \
   --gamma 2.4
 
+# Use a generic panel-tech preset with a custom monitor name
+yutani calibrate --display generic-qdoled --name "MSI MPG 321URX" --gamut rec709 --gamma 2.4
+
 # Target a specific colorimeter when multiple instruments are connected
-yutani calibrate --device smile --display pa279crv --gamut p3 --gamma 2.2 --pure-power
+yutani calibrate --device smile --display xmp310 --gamut p3 --gamma 2.2 --pure-power
 yutani calibrate --display mq16ahe --gamut rec709 --srgb --no-ccmx
 
 # Export the built-in Yutani CRT icon as a standalone PNG

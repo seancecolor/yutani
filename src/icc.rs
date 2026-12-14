@@ -6,119 +6,628 @@ use lcms2::{
 
 use crate::driver::spyder::XyzReading;
 
-/// Supported ASUS monitor models for calibration and ICC profile tagging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum DisplayTarget {
-    /// ASUS ProArt PA32UCDM — 31.5" 4K UHD 240Hz QD-OLED reference monitor.
-    #[default]
-    Pa32Ucdm,
-    /// ASUS ProArt PA279CRV — 27" 4K UHD IPS LED monitor (~1000:1 contrast).
-    Pa279Crv,
-    /// ASUS ZenScreen MQ16AHE — 15.6" FHD Portable OLED monitor.
-    Mq16Ahe,
+/// Underlying panel emitter / backlight technology governing APL behavior,
+/// black-floor expectations, and optional SpyderX-family spectral CCMX compensation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTech {
+    /// Samsung Quantum-Dot OLED (narrow-band RGB emission, true zero black, ABL-sensitive).
+    QdOled,
+    /// LG WRBG / WOLED (white subpixel + color filters, true zero black, ABL-sensitive).
+    Woled,
+    /// Direct RGB / JOLED / Tandem OLED (true zero black, ABL-sensitive).
+    RgbOled,
+    /// Wide-gamut PFS/KSF phosphor W-LED IPS (~1000:1–1500:1 contrast).
+    PfsWledIps,
+    /// High-contrast IPS Black (~2000:1 native contrast, PFS W-LED backlight).
+    IpsBlack,
+    /// Mini-LED / Quantum-Dot Enhancement Film (QDEF) LCD with local dimming.
+    MiniLedQdef,
+    /// Dual-layer reference LCD (e.g. Sony BVM-HX310/HX3110; near-OLED black floor without ABL).
+    DualLayerLcd,
+    /// Standard sRGB W-LED IPS (~1000:1 contrast).
+    StandardWledIps,
 }
 
-impl DisplayTarget {
-    pub const ALL: [DisplayTarget; 3] = [
-        DisplayTarget::Pa32Ucdm,
-        DisplayTarget::Pa279Crv,
-        DisplayTarget::Mq16Ahe,
-    ];
-
-    pub fn from_cli_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pa279crv" | "279" | "pa279" => Self::Pa279Crv,
-            "mq16ahe" | "mq16" | "zenscreen" => Self::Mq16Ahe,
-            _ => Self::Pa32Ucdm,
-        }
-    }
-
-    pub fn short_code(self) -> &'static str {
-        match self {
-            Self::Pa32Ucdm => "PA32UCDM",
-            Self::Pa279Crv => "PA279CRV",
-            Self::Mq16Ahe => "MQ16AHE",
-        }
-    }
-
-    pub fn full_name(self) -> &'static str {
-        match self {
-            Self::Pa32Ucdm => "ASUS ProArt PA32UCDM",
-            Self::Pa279Crv => "ASUS ProArt PA279CRV",
-            Self::Mq16Ahe => "ASUS ZenScreen MQ16AHE",
-        }
-    }
-
-    pub fn panel_spec(self) -> &'static str {
-        match self {
-            Self::Pa32Ucdm => "31.5\" 4K UHD QD-OLED (240Hz // True Zero-Black)",
-            Self::Pa279Crv => "27.0\" 4K UHD IPS LED (60Hz // ~1000:1 Backlit)",
-            Self::Mq16Ahe => "15.6\" FHD Portable OLED (60Hz // True Zero-Black)",
-        }
-    }
-
-    pub fn button_label(self) -> &'static str {
-        match self {
-            Self::Pa32Ucdm => " [ ASUS PA32UCDM (32\" QD-OLED) ] ",
-            Self::Pa279Crv => " [ ASUS PA279CRV (27\" 4K IPS) ] ",
-            Self::Mq16Ahe => " [ ASUS MQ16AHE (16\" OLED) ] ",
-        }
-    }
-
-    pub fn default_target_nits(self) -> f64 {
-        match self {
-            Self::Pa32Ucdm => 100.0,
-            Self::Pa279Crv => 120.0,
-            Self::Mq16Ahe => 100.0,
-        }
+impl PanelTech {
+    pub fn is_oled(self) -> bool {
+        matches!(self, Self::QdOled | Self::Woled | Self::RgbOled)
     }
 
     pub fn fallback_black_nits(self) -> f64 {
         match self {
-            Self::Pa32Ucdm | Self::Mq16Ahe => 0.0005,
-            Self::Pa279Crv => 0.10,
+            Self::QdOled | Self::Woled | Self::RgbOled => 0.0005,
+            Self::DualLayerLcd => 0.001,
+            Self::MiniLedQdef => 0.02,
+            Self::IpsBlack => 0.05,
+            Self::PfsWledIps | Self::StandardWledIps => 0.10,
         }
     }
 
-    /// Returns `true` for self-emissive OLED / QD-OLED panels that benefit from
-    /// 10% windowed APL-stabilized patch rendering to avoid Auto Brightness Limiter (ABL).
-    pub fn is_oled(self) -> bool {
-        matches!(self, Self::Pa32Ucdm | Self::Mq16Ahe)
-    }
-
     /// 3x3 Colorimeter Correction Matrix (CCMX) compensating for SpyderX2 / SpyderPro
-    /// filter metameric shift on narrow-band QD-OLED, W-LED IPS, and RGB OLED emission spectra.
+    /// filter metameric shift on common panel emission spectra.
     /// Row-normalized to preserve CIE D65 whitepoint (`[0.95047, 1.00000, 1.08883]`) without tinting.
     pub fn ccmx_matrix(self) -> [[f64; 3]; 3] {
         match self {
-            // QD-OLED (D65-neutral spectral compensation)
-            Self::Pa32Ucdm => [
+            // QD-OLED (narrow-band Quantum-Dot RGB)
+            Self::QdOled => [
                 [1.0032, -0.0020, -0.0010],
                 [0.0012, 0.9990, -0.0001],
                 [-0.0006, -0.0018, 1.0022],
             ],
-            // Wide-gamut PFS/KSF phosphor W-LED IPS (D65-neutral)
-            Self::Pa279Crv => [
+            // LG WOLED / WRBG OLED
+            Self::Woled => [
+                [1.0022, -0.0014, -0.0006],
+                [0.0009, 0.9992, -0.0001],
+                [-0.0004, -0.0011, 1.0014],
+            ],
+            // Direct RGB / JOLED OLED
+            Self::RgbOled => [
+                [1.0026, -0.0016, -0.0008],
+                [0.0010, 0.9991, -0.0001],
+                [-0.0005, -0.0014, 1.0017],
+            ],
+            // Wide-gamut PFS/KSF phosphor W-LED IPS & IPS Black
+            Self::PfsWledIps | Self::IpsBlack => [
                 [1.0020, -0.0013, -0.0006],
                 [0.0008, 0.9993, -0.0001],
                 [-0.0004, -0.0010, 1.0013],
             ],
-            // RGB OLED (D65-neutral)
-            Self::Mq16Ahe => [
-                [1.0026, -0.0016, -0.0008],
-                [0.0010, 0.9991, -0.0001],
-                [-0.0005, -0.0014, 1.0017],
+            // Mini-LED / QDEF Quantum-Dot LCD & Dual-Layer Reference LCD
+            Self::MiniLedQdef | Self::DualLayerLcd => [
+                [1.0025, -0.0015, -0.0008],
+                [0.0009, 0.9992, -0.0001],
+                [-0.0005, -0.0013, 1.0016],
+            ],
+            // Standard sRGB W-LED IPS
+            Self::StandardWledIps => [
+                [1.0010, -0.0006, -0.0003],
+                [0.0004, 0.9997, -0.0001],
+                [-0.0002, -0.0005, 1.0006],
             ],
         }
     }
 
     pub fn ccmx_label(self) -> &'static str {
         match self {
-            Self::Pa32Ucdm => "QD-OLED 3x3 CCMX (Narrow-Band Quantum Dot Spectral Compensation)",
-            Self::Pa279Crv => "PFS W-LED 3x3 CCMX (Wide-Gamut IPS Spectral Compensation)",
-            Self::Mq16Ahe => "RGB-OLED 3x3 CCMX (Emissive OLED Spectral Compensation)",
+            Self::QdOled => "QD-OLED 3x3 CCMX (Narrow-Band Quantum Dot Spectral Compensation)",
+            Self::Woled => "WOLED 3x3 CCMX (LG WRBG OLED Spectral Compensation)",
+            Self::RgbOled => "RGB-OLED 3x3 CCMX (Emissive RGB OLED Spectral Compensation)",
+            Self::PfsWledIps => "PFS W-LED 3x3 CCMX (Wide-Gamut IPS Spectral Compensation)",
+            Self::IpsBlack => "IPS Black 3x3 CCMX (PFS W-LED 2000:1 IPS Spectral Compensation)",
+            Self::MiniLedQdef => "Mini-LED QDEF 3x3 CCMX (Quantum-Dot LCD Spectral Compensation)",
+            Self::DualLayerLcd => "Dual-Layer LCD 3x3 CCMX (Reference Mastering LCD Compensation)",
+            Self::StandardWledIps => "Standard W-LED 3x3 CCMX (sRGB IPS Spectral Compensation)",
         }
     }
+}
+
+/// Built-in display presets for common colorist/grading monitors plus generic panel-tech fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DisplayTarget {
+    // --- ASUS ProArt & ZenScreen ---
+    /// ASUS ProArt PA32UCDM — 31.5" 4K UHD 240Hz QD-OLED reference monitor.
+    #[default]
+    Pa32Ucdm,
+    /// ASUS ProArt PA32UCG / PA32UCX — 32" 4K Mini-LED HDR reference monitor.
+    Pa32Ucg,
+    /// ASUS ProArt PA279CRV — 27" 4K UHD IPS LED monitor (~1000:1 contrast).
+    Pa279Crv,
+    /// ASUS ZenScreen MQ16AHE — 15.6" FHD Portable OLED monitor.
+    Mq16Ahe,
+
+    // --- Flanders Scientific (FSI) ---
+    /// Flanders Scientific XMP310 — 31.5" 4K QD-OLED mastering monitor.
+    FsiXmp310,
+    /// Flanders Scientific DM241 / DM242 — 24" FHD broadcast reference IPS.
+    FsiDm242,
+    /// Flanders Scientific DM220 — 21.6" FHD RGB OLED broadcast monitor.
+    FsiDm220,
+
+    // --- LG OLED & UltraFine ---
+    /// LG OLED C2 / C3 / C4 / G4 — 4K WOLED client/grading TV.
+    LgOledC,
+    /// LG UltraFine 32EP950 — 31.5" 4K JOLED RGB OLED reference monitor.
+    Lg32Ep950,
+
+    // --- Sony Professional ---
+    /// Sony BVM-HX310 / HX3110 — 31" 4K Dual-Layer LCD mastering monitor.
+    SonyBvmHx310,
+    /// Sony PVM-X2400 — 24" 4K Trimaster IPS grading monitor.
+    SonyPvmX2400,
+
+    // --- EIZO ColorEdge ---
+    /// EIZO ColorEdge CG319X / CG3100X — 31.1" DCI-4K Wide-Gamut IPS.
+    EizoCg319X,
+    /// EIZO ColorEdge CG2700X / CS2740 — 27" 4K Wide-Gamut IPS.
+    EizoCg2700X,
+
+    // --- Apple ---
+    /// Apple Pro Display XDR — 32" 6K Mini-LED Retina reference display.
+    AppleProXdr,
+    /// Apple Studio Display — 27" 5K P3 W-LED IPS display.
+    AppleStudioDisplay,
+
+    // --- Dell UltraSharp ---
+    /// Dell UltraSharp UP3221Q — 31.5" 4K Mini-LED PremierColor monitor.
+    DellUp3221Q,
+    /// Dell UltraSharp U2723QE / U3223QE — 4K IPS Black (~2000:1) monitor.
+    DellU3223Qe,
+
+    // --- BenQ ---
+    /// BenQ PhotoVue SW272U / PD3220U — 4K Wide-Gamut IPS monitor.
+    BenqSw272U,
+
+    // --- Generic Panel-Tech Presets (for any unlisted monitor) ---
+    GenericQdOled,
+    GenericWoled,
+    GenericRgbOled,
+    GenericWideIps,
+    GenericMiniLed,
+    GenericStandardIps,
+}
+
+impl DisplayTarget {
+    pub const ALL: &'static [DisplayTarget] = &[
+        // ASUS
+        DisplayTarget::Pa32Ucdm,
+        DisplayTarget::Pa32Ucg,
+        DisplayTarget::Pa279Crv,
+        DisplayTarget::Mq16Ahe,
+        // Flanders Scientific
+        DisplayTarget::FsiXmp310,
+        DisplayTarget::FsiDm242,
+        DisplayTarget::FsiDm220,
+        // LG
+        DisplayTarget::LgOledC,
+        DisplayTarget::Lg32Ep950,
+        // Sony
+        DisplayTarget::SonyBvmHx310,
+        DisplayTarget::SonyPvmX2400,
+        // EIZO
+        DisplayTarget::EizoCg319X,
+        DisplayTarget::EizoCg2700X,
+        // Apple
+        DisplayTarget::AppleProXdr,
+        DisplayTarget::AppleStudioDisplay,
+        // Dell
+        DisplayTarget::DellUp3221Q,
+        DisplayTarget::DellU3223Qe,
+        // BenQ
+        DisplayTarget::BenqSw272U,
+        // Generic Panel-Tech Fallbacks
+        DisplayTarget::GenericQdOled,
+        DisplayTarget::GenericWoled,
+        DisplayTarget::GenericRgbOled,
+        DisplayTarget::GenericWideIps,
+        DisplayTarget::GenericMiniLed,
+        DisplayTarget::GenericStandardIps,
+    ];
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm | Self::Pa32Ucg | Self::Pa279Crv | Self::Mq16Ahe => {
+                "ASUS ProArt / ZenScreen"
+            }
+            Self::FsiXmp310 | Self::FsiDm242 | Self::FsiDm220 => "Flanders Scientific",
+            Self::LgOledC | Self::Lg32Ep950 => "LG OLED / UltraFine",
+            Self::SonyBvmHx310 | Self::SonyPvmX2400 => "Sony Professional",
+            Self::EizoCg319X | Self::EizoCg2700X => "EIZO ColorEdge",
+            Self::AppleProXdr | Self::AppleStudioDisplay => "Apple",
+            Self::DellUp3221Q | Self::DellU3223Qe => "Dell UltraSharp",
+            Self::BenqSw272U => "BenQ PhotoVue / DesignVue",
+            Self::GenericQdOled
+            | Self::GenericWoled
+            | Self::GenericRgbOled
+            | Self::GenericWideIps
+            | Self::GenericMiniLed
+            | Self::GenericStandardIps => "Generic Panel Tech (Any Monitor)",
+        }
+    }
+
+    pub fn cli_key(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm => "pa32ucdm",
+            Self::Pa32Ucg => "pa32ucg",
+            Self::Pa279Crv => "pa279crv",
+            Self::Mq16Ahe => "mq16ahe",
+            Self::FsiXmp310 => "xmp310",
+            Self::FsiDm242 => "dm242",
+            Self::FsiDm220 => "dm220",
+            Self::LgOledC => "lg-oled",
+            Self::Lg32Ep950 => "32ep950",
+            Self::SonyBvmHx310 => "bvm-hx310",
+            Self::SonyPvmX2400 => "pvm-x2400",
+            Self::EizoCg319X => "cg319x",
+            Self::EizoCg2700X => "cg2700x",
+            Self::AppleProXdr => "xdr",
+            Self::AppleStudioDisplay => "studio-display",
+            Self::DellUp3221Q => "up3221q",
+            Self::DellU3223Qe => "u3223qe",
+            Self::BenqSw272U => "sw272u",
+            Self::GenericQdOled => "generic-qdoled",
+            Self::GenericWoled => "generic-woled",
+            Self::GenericRgbOled => "generic-oled",
+            Self::GenericWideIps => "generic-wide-ips",
+            Self::GenericMiniLed => "generic-miniled",
+            Self::GenericStandardIps => "generic-ips",
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Self {
+        let key = s.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "pa32ucdm" | "32ucdm" => Self::Pa32Ucdm,
+            "pa32ucg" | "pa32ucx" | "32ucg" => Self::Pa32Ucg,
+            "pa279crv" | "279" | "pa279" => Self::Pa279Crv,
+            "mq16ahe" | "mq16" | "zenscreen" => Self::Mq16Ahe,
+            "xmp310" | "fsi-xmp310" | "flanders-xmp310" => Self::FsiXmp310,
+            "dm242" | "dm241" | "dm240" | "fsi-dm242" => Self::FsiDm242,
+            "dm220" | "fsi-dm220" => Self::FsiDm220,
+            "lg-oled" | "lgoled" | "c2" | "c3" | "c4" | "g3" | "g4" => Self::LgOledC,
+            "32ep950" | "lg-32ep950" | "27ep950" => Self::Lg32Ep950,
+            "bvm-hx310" | "hx310" | "hx3110" | "bvm-hx3110" => Self::SonyBvmHx310,
+            "pvm-x2400" | "pvm-x1800" | "pvm-x3200" | "x2400" => Self::SonyPvmX2400,
+            "cg319x" | "cg3100x" | "eizo-cg319x" => Self::EizoCg319X,
+            "cg2700x" | "cg2700s" | "cs2740" | "eizo-cg2700x" => Self::EizoCg2700X,
+            "xdr" | "pro-xdr" | "pro-display-xdr" => Self::AppleProXdr,
+            "studio-display" | "studio" => Self::AppleStudioDisplay,
+            "up3221q" | "dell-up3221q" => Self::DellUp3221Q,
+            "u3223qe" | "u2723qe" | "u2725qe" | "ips-black" => Self::DellU3223Qe,
+            "sw272u" | "sw321c" | "pd3220u" | "benq" => Self::BenqSw272U,
+            "generic-qdoled" | "qdoled" | "qd-oled" => Self::GenericQdOled,
+            "generic-woled" | "woled" => Self::GenericWoled,
+            "generic-oled" | "oled" | "rgb-oled" => Self::GenericRgbOled,
+            "generic-wide-ips" | "wide-ips" | "pfs-ips" => Self::GenericWideIps,
+            "generic-miniled" | "miniled" | "mini-led" => Self::GenericMiniLed,
+            "generic-ips" | "ips" | "srgb-ips" => Self::GenericStandardIps,
+            _ => Self::Pa32Ucdm,
+        }
+    }
+
+    /// Best-effort match of a Linux EDID monitor name string to a built-in display preset.
+    pub fn try_match_edid_name(edid_name: &str) -> Option<Self> {
+        let u = edid_name.trim().to_ascii_uppercase();
+        if u.contains("PA32UCDM") {
+            Some(Self::Pa32Ucdm)
+        } else if u.contains("PA32UCG") || u.contains("PA32UCX") {
+            Some(Self::Pa32Ucg)
+        } else if u.contains("PA279CRV") {
+            Some(Self::Pa279Crv)
+        } else if u.contains("MQ16AHE") {
+            Some(Self::Mq16Ahe)
+        } else if u.contains("XMP310") {
+            Some(Self::FsiXmp310)
+        } else if u.contains("DM241") || u.contains("DM242") || u.contains("DM240") {
+            Some(Self::FsiDm242)
+        } else if u.contains("DM220") {
+            Some(Self::FsiDm220)
+        } else if u.contains("32EP950") || u.contains("27EP950") {
+            Some(Self::Lg32Ep950)
+        } else if u.contains("LG TV") || u.contains("OLED42C") || u.contains("OLED48C")
+            || u.contains("OLED55C") || u.contains("OLED65C") || u.contains("OLED55G")
+            || u.contains("OLED65G")
+        {
+            Some(Self::LgOledC)
+        } else if u.contains("HX310") || u.contains("HX3110") {
+            Some(Self::SonyBvmHx310)
+        } else if u.contains("PVM-X") || u.contains("PVMX") {
+            Some(Self::SonyPvmX2400)
+        } else if u.contains("CG319X") || u.contains("CG3100X") {
+            Some(Self::EizoCg319X)
+        } else if u.contains("CG2700") || u.contains("CS2740") {
+            Some(Self::EizoCg2700X)
+        } else if u.contains("PRO DISPLAY XDR") {
+            Some(Self::AppleProXdr)
+        } else if u.contains("STUDIO DISPLAY") {
+            Some(Self::AppleStudioDisplay)
+        } else if u.contains("UP3221Q") {
+            Some(Self::DellUp3221Q)
+        } else if u.contains("U3223QE") || u.contains("U2723QE") || u.contains("U2725QE") {
+            Some(Self::DellU3223Qe)
+        } else if u.contains("SW272U") || u.contains("SW321C") || u.contains("PD3220U") {
+            Some(Self::BenqSw272U)
+        } else {
+            None
+        }
+    }
+
+    pub fn panel_tech(self) -> PanelTech {
+        match self {
+            Self::Pa32Ucdm | Self::FsiXmp310 | Self::GenericQdOled => PanelTech::QdOled,
+            Self::LgOledC | Self::GenericWoled => PanelTech::Woled,
+            Self::Mq16Ahe | Self::FsiDm220 | Self::Lg32Ep950 | Self::GenericRgbOled => {
+                PanelTech::RgbOled
+            }
+            Self::Pa32Ucg | Self::AppleProXdr | Self::DellUp3221Q | Self::GenericMiniLed => {
+                PanelTech::MiniLedQdef
+            }
+            Self::SonyBvmHx310 => PanelTech::DualLayerLcd,
+            Self::DellU3223Qe => PanelTech::IpsBlack,
+            Self::Pa279Crv
+            | Self::FsiDm242
+            | Self::SonyPvmX2400
+            | Self::EizoCg319X
+            | Self::EizoCg2700X
+            | Self::AppleStudioDisplay
+            | Self::BenqSw272U
+            | Self::GenericWideIps => PanelTech::PfsWledIps,
+            Self::GenericStandardIps => PanelTech::StandardWledIps,
+        }
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm => "PA32UCDM",
+            Self::Pa32Ucg => "PA32UCG",
+            Self::Pa279Crv => "PA279CRV",
+            Self::Mq16Ahe => "MQ16AHE",
+            Self::FsiXmp310 => "FSI_XMP310",
+            Self::FsiDm242 => "FSI_DM242",
+            Self::FsiDm220 => "FSI_DM220",
+            Self::LgOledC => "LG_OLED",
+            Self::Lg32Ep950 => "LG_32EP950",
+            Self::SonyBvmHx310 => "SONY_BVM_HX310",
+            Self::SonyPvmX2400 => "SONY_PVM_X2400",
+            Self::EizoCg319X => "EIZO_CG319X",
+            Self::EizoCg2700X => "EIZO_CG2700X",
+            Self::AppleProXdr => "Apple_ProXDR",
+            Self::AppleStudioDisplay => "Apple_StudioDisplay",
+            Self::DellUp3221Q => "Dell_UP3221Q",
+            Self::DellU3223Qe => "Dell_U3223QE",
+            Self::BenqSw272U => "BenQ_SW272U",
+            Self::GenericQdOled => "QDOLED",
+            Self::GenericWoled => "WOLED",
+            Self::GenericRgbOled => "OLED",
+            Self::GenericWideIps => "WideIPS",
+            Self::GenericMiniLed => "MiniLED",
+            Self::GenericStandardIps => "IPS",
+        }
+    }
+
+    pub fn full_name(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm => "ASUS ProArt PA32UCDM",
+            Self::Pa32Ucg => "ASUS ProArt PA32UCG / PA32UCX",
+            Self::Pa279Crv => "ASUS ProArt PA279CRV",
+            Self::Mq16Ahe => "ASUS ZenScreen MQ16AHE",
+            Self::FsiXmp310 => "Flanders Scientific XMP310",
+            Self::FsiDm242 => "Flanders Scientific DM241 / DM242",
+            Self::FsiDm220 => "Flanders Scientific DM220",
+            Self::LgOledC => "LG OLED C2 / C3 / C4 / G4",
+            Self::Lg32Ep950 => "LG UltraFine 32EP950",
+            Self::SonyBvmHx310 => "Sony BVM-HX310 / HX3110",
+            Self::SonyPvmX2400 => "Sony PVM-X2400",
+            Self::EizoCg319X => "EIZO ColorEdge CG319X / CG3100X",
+            Self::EizoCg2700X => "EIZO ColorEdge CG2700X / CS2740",
+            Self::AppleProXdr => "Apple Pro Display XDR",
+            Self::AppleStudioDisplay => "Apple Studio Display",
+            Self::DellUp3221Q => "Dell UltraSharp UP3221Q",
+            Self::DellU3223Qe => "Dell UltraSharp U2723QE / U3223QE",
+            Self::BenqSw272U => "BenQ PhotoVue SW272U / PD3220U",
+            Self::GenericQdOled => "Generic QD-OLED Display",
+            Self::GenericWoled => "Generic WOLED Display",
+            Self::GenericRgbOled => "Generic RGB OLED Display",
+            Self::GenericWideIps => "Generic Wide-Gamut IPS (PFS/KSF)",
+            Self::GenericMiniLed => "Generic Mini-LED / QDEF LCD",
+            Self::GenericStandardIps => "Generic Standard W-LED IPS",
+        }
+    }
+
+    pub fn panel_spec(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm => "31.5\" 4K UHD QD-OLED (240Hz // True Zero-Black)",
+            Self::Pa32Ucg => "32.0\" 4K UHD Mini-LED HDR (1152-Zone QDEF)",
+            Self::Pa279Crv => "27.0\" 4K UHD IPS LED (60Hz // ~1000:1 Backlit)",
+            Self::Mq16Ahe => "15.6\" FHD Portable OLED (60Hz // True Zero-Black)",
+            Self::FsiXmp310 => "31.5\" 4K QD-OLED Mastering (True Zero-Black)",
+            Self::FsiDm242 => "24.0\" FHD 10-Bit Broadcast IPS (PFS W-LED)",
+            Self::FsiDm220 => "21.6\" FHD RGB OLED Reference (True Zero-Black)",
+            Self::LgOledC => "4K WRBG WOLED Reference / Client TV (True Zero-Black)",
+            Self::Lg32Ep950 => "31.5\" 4K JOLED RGB OLED (True Zero-Black)",
+            Self::SonyBvmHx310 => "31.0\" 4K Dual-Layer Trimaster LCD (0.001 cd/m² Black)",
+            Self::SonyPvmX2400 => "24.0\" 4K Trimaster IPS Grading Monitor",
+            Self::EizoCg319X => "31.1\" DCI-4K Wide-Gamut IPS (~1500:1 Contrast)",
+            Self::EizoCg2700X => "27.0\" 4K UHD Wide-Gamut IPS (PFS W-LED)",
+            Self::AppleProXdr => "32.0\" 6K Mini-LED Retina XDR (576-Zone Local Dimming)",
+            Self::AppleStudioDisplay => "27.0\" 5K Retina P3 W-LED IPS (~1200:1 Contrast)",
+            Self::DellUp3221Q => "31.5\" 4K Mini-LED PremierColor (2000-Zone Local Dimming)",
+            Self::DellU3223Qe => "27\"/32\" 4K IPS Black (~2000:1 Native Contrast)",
+            Self::BenqSw272U => "27\"/32\" 4K Wide-Gamut P3/AdobeRGB IPS",
+            Self::GenericQdOled => "Self-Emissive QD-OLED (10% Windowed APL // Zero-Black)",
+            Self::GenericWoled => "Self-Emissive LG WOLED / WRBG (10% Windowed APL // Zero-Black)",
+            Self::GenericRgbOled => "Self-Emissive RGB / Tandem OLED (10% Windowed APL // Zero-Black)",
+            Self::GenericWideIps => "Wide-Gamut P3/AdobeRGB IPS (PFS/KSF W-LED Backlight)",
+            Self::GenericMiniLed => "Mini-LED / Quantum-Dot LCD (Local Dimming Backlight)",
+            Self::GenericStandardIps => "Standard sRGB W-LED IPS (~1000:1 Contrast)",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Pa32Ucdm => "ASUS ProArt PA32UCDM (32\" QD-OLED)",
+            Self::Pa32Ucg => "ASUS ProArt PA32UCG / UCX (32\" Mini-LED)",
+            Self::Pa279Crv => "ASUS ProArt PA279CRV (27\" 4K IPS)",
+            Self::Mq16Ahe => "ASUS ZenScreen MQ16AHE (16\" RGB OLED)",
+            Self::FsiXmp310 => "Flanders Scientific XMP310 (31.5\" QD-OLED)",
+            Self::FsiDm242 => "Flanders Scientific DM241 / DM242 (24\" IPS)",
+            Self::FsiDm220 => "Flanders Scientific DM220 (21.6\" RGB OLED)",
+            Self::LgOledC => "LG OLED C2 / C3 / C4 / G4 (WOLED)",
+            Self::Lg32Ep950 => "LG UltraFine 32EP950 (31.5\" RGB OLED)",
+            Self::SonyBvmHx310 => "Sony BVM-HX310 / HX3110 (Dual-Layer LCD)",
+            Self::SonyPvmX2400 => "Sony PVM-X2400 (24\" Trimaster IPS)",
+            Self::EizoCg319X => "EIZO ColorEdge CG319X / CG3100X (31\" IPS)",
+            Self::EizoCg2700X => "EIZO ColorEdge CG2700X / CS2740 (27\" IPS)",
+            Self::AppleProXdr => "Apple Pro Display XDR (32\" Mini-LED)",
+            Self::AppleStudioDisplay => "Apple Studio Display (27\" 5K IPS)",
+            Self::DellUp3221Q => "Dell UltraSharp UP3221Q (32\" Mini-LED)",
+            Self::DellU3223Qe => "Dell UltraSharp U2723QE / U3223QE (IPS Black)",
+            Self::BenqSw272U => "BenQ PhotoVue SW272U / PD3220U (4K IPS)",
+            Self::GenericQdOled => "Generic QD-OLED (Any Monitor)",
+            Self::GenericWoled => "Generic WOLED (Any Monitor)",
+            Self::GenericRgbOled => "Generic RGB OLED (Any Monitor)",
+            Self::GenericWideIps => "Generic Wide-Gamut IPS (PFS/KSF)",
+            Self::GenericMiniLed => "Generic Mini-LED / QDEF LCD",
+            Self::GenericStandardIps => "Generic Standard W-LED IPS",
+        }
+    }
+
+    pub fn default_target_nits(self) -> f64 {
+        match self {
+            Self::Pa279Crv
+            | Self::AppleStudioDisplay
+            | Self::DellU3223Qe
+            | Self::BenqSw272U
+            | Self::GenericWideIps
+            | Self::GenericStandardIps => 120.0,
+            _ => 100.0,
+        }
+    }
+
+    pub fn fallback_black_nits(self) -> f64 {
+        self.panel_tech().fallback_black_nits()
+    }
+
+    /// Returns `true` for self-emissive OLED / QD-OLED / WOLED panels that benefit from
+    /// 10% windowed APL-stabilized patch rendering to avoid Auto Brightness Limiter (ABL).
+    pub fn is_oled(self) -> bool {
+        self.panel_tech().is_oled()
+    }
+
+    /// 3x3 Colorimeter Correction Matrix (CCMX) compensating for SpyderX2 / SpyderPro
+    /// filter metameric shift on this preset's panel technology.
+    pub fn ccmx_matrix(self) -> [[f64; 3]; 3] {
+        self.panel_tech().ccmx_matrix()
+    }
+
+    pub fn ccmx_label(self) -> &'static str {
+        self.panel_tech().ccmx_label()
+    }
+
+    /// Filename-safe short code, preferring `custom_name` when provided.
+    pub fn effective_short_code(self, custom_name: Option<&str>) -> String {
+        if let Some(raw) = custom_name {
+            let sanitized = sanitize_profile_token(raw);
+            if !sanitized.is_empty() {
+                return sanitized;
+            }
+        }
+        self.short_code().to_string()
+    }
+
+    /// Human-readable display name for ICC `ProfileDescriptionTag` and UI headers,
+    /// preferring `custom_name` when provided.
+    pub fn effective_full_name(self, custom_name: Option<&str>) -> String {
+        if let Some(raw) = custom_name {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        self.full_name().to_string()
+    }
+}
+
+/// Sanitize a user-entered or EDID monitor name into a clean, cross-platform ICC filename token.
+pub fn sanitize_profile_token(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace() || ch == '/') && !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out.chars().take(40).collect()
+}
+
+/// A connected Linux DRM monitor discovered directly from kernel EDID blobs.
+#[derive(Clone, Debug)]
+pub struct DetectedEdidMonitor {
+    pub connector: String,
+    pub manufacturer_id: String,
+    pub model_name: String,
+    pub matched_preset: Option<DisplayTarget>,
+}
+
+/// Parse the 3-letter PNP manufacturer ID and 0xFC Monitor Name descriptor from a raw EDID block.
+pub fn parse_edid_monitor_info(edid: &[u8]) -> Option<(String, String)> {
+    const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+    if edid.len() < 128 || edid[..8] != HEADER {
+        return None;
+    }
+
+    let mfg_raw = u16::from_be_bytes([edid[8], edid[9]]);
+    let c1 = (((mfg_raw >> 10) & 0x1F) as u8).saturating_add(b'A' - 1);
+    let c2 = (((mfg_raw >> 5) & 0x1F) as u8).saturating_add(b'A' - 1);
+    let c3 = ((mfg_raw & 0x1F) as u8).saturating_add(b'A' - 1);
+    let manufacturer_id: String = [c1, c2, c3]
+        .iter()
+        .map(|&b| if b.is_ascii_uppercase() { b as char } else { '?' })
+        .collect();
+
+    let mut model_name = String::new();
+    for offset in [54usize, 72, 90, 108] {
+        let desc = &edid[offset..offset + 18];
+        if desc[0] == 0x00 && desc[1] == 0x00 && desc[2] == 0x00 && desc[3] == 0xFC && desc[4] == 0x00
+        {
+            let text = String::from_utf8_lossy(&desc[5..18]);
+            let cleaned = text.trim_matches(|c: char| c == '\n' || c == '\r' || c == '\0' || c.is_whitespace());
+            if !cleaned.is_empty() {
+                model_name = cleaned.to_string();
+                break;
+            }
+        }
+    }
+
+    if model_name.is_empty() {
+        return None;
+    }
+    Some((manufacturer_id, model_name))
+}
+
+/// Scan `/sys/class/drm/card*-*/` for connected monitors and parse their EDID model names.
+pub fn detect_connected_edid_monitors() -> Vec<DetectedEdidMonitor> {
+    let mut results = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return results;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("card") || !name.contains('-') {
+            continue;
+        }
+        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        if status.trim() != "connected" {
+            continue;
+        }
+        let Ok(edid) = std::fs::read(path.join("edid")) else {
+            continue;
+        };
+        if let Some((manufacturer_id, model_name)) = parse_edid_monitor_info(&edid) {
+            let connector = name
+                .split_once('-')
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or(name);
+            let matched_preset = DisplayTarget::try_match_edid_name(&model_name);
+            results.push(DetectedEdidMonitor {
+                connector,
+                manufacturer_id,
+                model_name,
+                matched_preset,
+            });
+        }
+    }
+
+    results.sort_by(|a, b| a.connector.cmp(&b.connector));
+    results
 }
 
 /// Target color gamut space for calibration and ICC profile primary metadata.
@@ -233,8 +742,13 @@ impl EotfConfig {
         }
     }
 
-    pub fn filename_for(self, target: DisplayTarget, gamut: ColorGamut) -> String {
-        let model = target.short_code();
+    pub fn filename_for_named(
+        self,
+        target: DisplayTarget,
+        custom_name: Option<&str>,
+        gamut: ColorGamut,
+    ) -> String {
+        let model = target.effective_short_code(custom_name);
         let g_code = gamut.short_code();
         let date = current_date_stamp();
         match self {
@@ -1269,6 +1783,7 @@ pub fn evaluate_verification_patch_de00(
 fn attach_metadata_and_vcgt(
     profile: &mut Profile,
     display: DisplayTarget,
+    custom_name: Option<&str>,
     gamut: ColorGamut,
     eotf: EotfConfig,
     vcgt_tables: &[Vec<u16>; 3],
@@ -1276,10 +1791,11 @@ fn attach_metadata_and_vcgt(
 ) {
     let mut desc = MLU::new(1);
     let date = current_date_stamp();
+    let display_name = display.effective_full_name(custom_name);
     let desc_text = if refinement_pass > 1 {
         format!(
             "Yutani {} [{}] - {} [{} // Pass {}]",
-            display.full_name(),
+            display_name,
             gamut.short_code(),
             eotf.display_label(),
             date,
@@ -1288,7 +1804,7 @@ fn attach_metadata_and_vcgt(
     } else {
         format!(
             "Yutani {} [{}] - {} [{}]",
-            display.full_name(),
+            display_name,
             gamut.short_code(),
             eotf.display_label(),
             date
@@ -1342,6 +1858,7 @@ fn build_profile_trc_curve(
 /// Generate a baseline ICC profile from white/black luminance values, display target, gamut, and EOTF.
 pub fn generate_bt1886_profile_with_eotf(
     display: DisplayTarget,
+    custom_name: Option<&str>,
     gamut: ColorGamut,
     white_lum: f64,
     black_lum: f64,
@@ -1366,13 +1883,14 @@ pub fn generate_bt1886_profile_with_eotf(
     attach_metadata_and_vcgt(
         &mut profile,
         display,
+        custom_name,
         gamut,
         eotf,
         &[ident.clone(), ident.clone(), ident],
         1,
     );
 
-    let filename = eotf.filename_for(display, gamut);
+    let filename = eotf.filename_for_named(display, custom_name, gamut);
     profile
         .save_profile_to_file(Path::new(&filename))
         .unwrap();
@@ -1385,6 +1903,7 @@ pub fn generate_bt1886_profile_with_eotf(
 fn build_and_save_calibrated_profile(
     meas: &CalibrationMeasurements,
     display: DisplayTarget,
+    custom_name: Option<&str>,
     gamut: ColorGamut,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
@@ -1474,6 +1993,7 @@ fn build_and_save_calibrated_profile(
     attach_metadata_and_vcgt(
         &mut profile,
         display,
+        custom_name,
         gamut,
         eotf,
         vcgt_tables,
@@ -1481,7 +2001,7 @@ fn build_and_save_calibrated_profile(
     );
 
     let mut saved_paths = Vec::new();
-    let base_filename = eotf.filename_for(display, gamut);
+    let base_filename = eotf.filename_for_named(display, custom_name, gamut);
     let filename = if refinement_pass > 1 {
         if let Some(stem) = base_filename.strip_suffix(".icc") {
             format!("{stem}_Pass{refinement_pass}.icc")
@@ -1517,6 +2037,7 @@ fn build_and_save_calibrated_profile(
 pub fn generate_profile_from_measurements(
     meas: &CalibrationMeasurements,
     display: DisplayTarget,
+    custom_name: Option<&str>,
     gamut: ColorGamut,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
@@ -1527,6 +2048,7 @@ pub fn generate_profile_from_measurements(
     let saved_paths = build_and_save_calibrated_profile(
         meas,
         display,
+        custom_name,
         gamut,
         eotf,
         trc_mode,
@@ -1546,6 +2068,7 @@ pub fn refine_profile_from_verification(
     base_vcgt: &VcgtSummary,
     verify_meas: &CalibrationMeasurements,
     display: DisplayTarget,
+    custom_name: Option<&str>,
     gamut: ColorGamut,
     eotf: EotfConfig,
     trc_mode: IccTrcMode,
@@ -1641,6 +2164,7 @@ pub fn refine_profile_from_verification(
     let saved_paths = build_and_save_calibrated_profile(
         base_meas,
         display,
+        custom_name,
         gamut,
         eotf,
         trc_mode,
@@ -1650,5 +2174,58 @@ pub fn refine_profile_from_verification(
     )?;
 
     Ok((saved_paths, refined_summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn display_targets_have_unique_cli_keys_and_roundtrip() {
+        let mut keys = HashSet::new();
+        for &target in DisplayTarget::ALL {
+            let key = target.cli_key();
+            assert!(keys.insert(key), "duplicate DisplayTarget CLI key: {key}");
+            assert_eq!(DisplayTarget::from_cli_str(key), target);
+        }
+    }
+
+    #[test]
+    fn custom_name_sanitization_and_fallback() {
+        assert_eq!(sanitize_profile_token("MSI MPG 321URX / OLED"), "MSI_MPG_321URX_OLED");
+        assert_eq!(
+            DisplayTarget::GenericQdOled.effective_short_code(Some("Samsung S95D")),
+            "Samsung_S95D"
+        );
+        assert_eq!(
+            DisplayTarget::Pa32Ucdm.effective_short_code(Some("   ")),
+            "PA32UCDM"
+        );
+        assert_eq!(
+            DisplayTarget::FsiXmp310.effective_full_name(None),
+            "Flanders Scientific XMP310"
+        );
+    }
+
+    #[test]
+    fn edid_parser_extracts_manufacturer_and_model() {
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        // "AUS" = (1 << 10) | (21 << 5) | 19 = 0x06B3
+        edid[8] = 0x06;
+        edid[9] = 0xB3;
+        // Monitor Name descriptor at byte 72
+        edid[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
+        edid[77..90].copy_from_slice(b"PA32UCDM\n    ");
+
+        let (mfg, model) = parse_edid_monitor_info(&edid).expect("EDID parse failed");
+        assert_eq!(mfg, "AUS");
+        assert_eq!(model, "PA32UCDM");
+        assert_eq!(
+            DisplayTarget::try_match_edid_name(&model),
+            Some(DisplayTarget::Pa32Ucdm)
+        );
+    }
 }
 
