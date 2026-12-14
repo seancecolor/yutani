@@ -47,10 +47,10 @@ jobs:
       - name: Install Rust stable toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Run unit tests and build release binary
         run: |
+          . "$HOME/.cargo/env"
           cargo test --locked
           cargo build --release --locked
           ./target/release/yutani --version
@@ -139,10 +139,10 @@ jobs:
       - name: Install Rust stable toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build release binary
         run: |
+          . "$HOME/.cargo/env"
           cargo build --release --locked
           ./target/release/yutani --version
 
