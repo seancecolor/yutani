@@ -1,0 +1,257 @@
+name: Build & Publish Multi-Distro Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and attach packages to (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  # Builds universal glibc 2.34 binary tarball + EL9/Fedora/openSUSE .rpm inside Rocky Linux 9
+  build-el9-rpm-and-tarball:
+    runs-on: ubuntu-latest
+    container:
+      image: rockylinux:9
+    steps:
+      - name: Install Rocky Linux 9 build dependencies
+        run: |
+          dnf install -y dnf-plugins-core epel-release
+          dnf config-manager --set-enabled crb
+          dnf install -y \
+            gcc \
+            git \
+            pkgconf-pkg-config \
+            systemd-devel \
+            libusb1-devel \
+            hidapi-devel \
+            lcms2-devel \
+            wayland-devel \
+            libxkbcommon-devel \
+            mesa-libEGL-devel \
+            rpm-build \
+            tar \
+            gzip \
+            binutils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run unit tests and build release binary
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          ./target/release/yutani --version
+
+      - name: Verify glibc compatibility (EL9 <= 2.34)
+        run: |
+          echo "Dynamic dependencies:"
+          ldd target/release/yutani
+          echo "Highest GLIBC symbol versions:"
+          objdump -T target/release/yutani | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5
+
+      - name: Package universal Linux x86_64 tarball and EL9/Fedora/openSUSE RPM
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)"
+          mkdir -p dist
+
+          # 1. Universal glibc 2.34 tarball (Rocky 9/10, Fedora, Nobara, Bazzite, Ubuntu 22.04+, Debian 12+, Arch, openSUSE)
+          STAGE="dist/yutani-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}/assets"
+          cp target/release/yutani "${STAGE}/yutani"
+          cp README.md install.sh install-nobara.sh uninstall-nobara.sh "${STAGE}/"
+          cp assets/60-yutani-colorimeters.rules assets/yutani.calibration.desktop assets/yutani.svg "${STAGE}/assets/"
+          tar -czf "dist/yutani-${TAG}-linux-x86_64.tar.gz" -C dist "yutani-${TAG}-linux-x86_64"
+          rm -rf "${STAGE}"
+
+          # 2. RPM package (Rocky 9/10, Alma, RHEL, Fedora, Nobara, openSUSE)
+          RPMTOP="$PWD/rpmbuild"
+          mkdir -p "${RPMTOP}/SOURCES" "${RPMTOP}/SPECS" "${RPMTOP}/BUILD" "${RPMTOP}/RPMS" "${RPMTOP}/SRPMS"
+          cp target/release/yutani "${RPMTOP}/SOURCES/yutani"
+          cp assets/yutani.calibration.desktop "${RPMTOP}/SOURCES/"
+          cp assets/yutani.svg "${RPMTOP}/SOURCES/"
+          cp assets/60-yutani-colorimeters.rules "${RPMTOP}/SOURCES/"
+          for sz in 256 128 64 48; do
+            ./target/release/yutani export-icon --output "${RPMTOP}/SOURCES/yutani-${sz}.png" --size "${sz}"
+          done
+          rpmbuild -bb \
+            --define "_topdir ${RPMTOP}" \
+            --define "yutani_version ${VERSION}" \
+            --define "dist .el9" \
+            packaging/rpm/yutani.spec
+          cp "${RPMTOP}"/RPMS/x86_64/yutani-*.rpm dist/
+
+          # Checksums
+          cd dist
+          for f in yutani-*.tar.gz yutani-*.rpm; do
+            sha256sum "$f" > "${f}.sha256"
+          done
+          ls -lh
+
+      - name: Upload EL9 tarball and RPM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-el9
+          path: dist/
+
+  # Builds Ubuntu 22.04/24.04/26.04, Kubuntu, Pop!_OS & Debian 12/13 .deb package
+  build-ubuntu-deb:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Install Ubuntu 22.04 build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            pkg-config \
+            libudev-dev \
+            libusb-1.0-0-dev \
+            libhidapi-dev \
+            liblcms2-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libegl1-mesa-dev \
+            dpkg-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          ./target/release/yutani --version
+
+      - name: Package Ubuntu / Debian amd64 .deb
+        run: |
+          VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)"
+          PKG="yutani_${VERSION}_amd64"
+          ROOT="debbuild/${PKG}"
+          mkdir -p \
+            "${ROOT}/DEBIAN" \
+            "${ROOT}/usr/bin" \
+            "${ROOT}/usr/share/applications" \
+            "${ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${ROOT}/usr/lib/udev/rules.d" \
+            dist
+
+          install -m 0755 target/release/yutani "${ROOT}/usr/bin/yutani"
+          install -m 0644 assets/yutani.calibration.desktop "${ROOT}/usr/share/applications/yutani.calibration.desktop"
+          install -m 0644 assets/yutani.svg "${ROOT}/usr/share/icons/hicolor/scalable/apps/yutani.svg"
+          install -m 0644 assets/yutani.svg "${ROOT}/usr/share/icons/hicolor/scalable/apps/yutani.calibration.svg"
+          install -m 0644 assets/60-yutani-colorimeters.rules "${ROOT}/usr/lib/udev/rules.d/60-yutani-colorimeters.rules"
+
+          for sz in 256 128 64 48; do
+            mkdir -p "${ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps"
+            ./target/release/yutani export-icon --output "${ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/yutani.png" --size "${sz}"
+            cp "${ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/yutani.png" "${ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/yutani.calibration.png"
+          done
+
+          cat > "${ROOT}/DEBIAN/control" <<EOF
+          Package: yutani
+          Version: ${VERSION}
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Visitant Media LLC <andrew@visitantmedia.com>
+          Depends: libc6 (>= 2.34), liblcms2-2, libusb-1.0-0, libudev1
+          Recommends: colord, libwayland-client0, libxkbcommon0
+          Homepage: https://github.com/seancecolor/yutani
+          Description: Wayland-native display profiler and 3x1024 VCGT ICC generator
+           Yutani drives USB/HID colorimeters directly over libusb with no ArgyllCMS
+           or X11 dependencies, providing 24 built-in colorist display presets,
+           Linux DRM EDID auto-detection, live OSD alignment, CIEDE2000 verification,
+           and closed-loop multi-pass VCGT refinement.
+          EOF
+
+          cat > "${ROOT}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v udevadm >/dev/null 2>&1; then
+              udevadm control --reload-rules >/dev/null 2>&1 || true
+              udevadm trigger --subsystem-match=usb --subsystem-match=hidraw >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+              gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          EOF
+          chmod 0755 "${ROOT}/DEBIAN/postinst"
+
+          cat > "${ROOT}/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v udevadm >/dev/null 2>&1; then
+              udevadm control --reload-rules >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+              gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          EOF
+          chmod 0755 "${ROOT}/DEBIAN/postrm"
+
+          dpkg-deb --build --root-owner-group "${ROOT}" "dist/${PKG}.deb"
+          cd dist
+          sha256sum "${PKG}.deb" > "${PKG}.deb.sha256"
+          ls -lh
+
+      - name: Upload Ubuntu/Debian .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-deb
+          path: dist/
+
+  publish-release:
+    needs: [build-el9-rpm-and-tarball, build-ubuntu-deb]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ls -lh all-dist/
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-dist/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" all-dist/* \
+              --repo "${{ github.repository }}" \
+              --title "Yutani ${TAG}" \
+              --generate-notes \
+              --latest
+          fi

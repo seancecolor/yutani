@@ -119,9 +119,39 @@ Any monitor can be calibrated with Yutani. The built-in presets configure defaul
 
 ## Installation
 
-### Nobara / Fedora Linux (Recommended)
+### Pre-Built Packages (Recommended — Rocky, Fedora, Nobara, Ubuntu, Debian, Arch, openSUSE)
 
-The included installer builds the release binary, installs native dependencies via `dnf`, exports multi-size CRT amber icons, sets up the KDE Plasma / FreeDesktop launcher and Desktop shortcut, and installs udev rules for non-root USB access:
+Download the latest release from [**GitHub Releases**](https://github.com/seancecolor/yutani/releases/latest):
+
+#### Rocky Linux 9 / 10, AlmaLinux, Fedora, Nobara, &amp; openSUSE (`.rpm`)
+Installs `/usr/bin/yutani`, icons, desktop launcher, and USB/HID colorimeter udev rules automatically:
+
+```bash
+sudo dnf install ./yutani-*-1.el9.x86_64.rpm
+# (or on openSUSE: sudo zypper install ./yutani-*-1.el9.x86_64.rpm)
+```
+
+#### Ubuntu 22.04 / 24.04 / 26.04, Kubuntu, Pop!_OS, &amp; Debian 12 / 13 (`.deb`)
+```bash
+sudo apt install ./yutani_*_amd64.deb
+```
+
+#### Universal Linux `x86_64` Archive (Arch, CachyOS, Bazzite/Aurora, NixOS, or any Wayland distro)
+Built on Rocky Linux 9 (`glibc 2.34`) for broad compatibility across modern Wayland distributions:
+
+```bash
+tar -xzf yutani-v1.1.0-linux-x86_64.tar.gz
+cd yutani-v1.1.0-linux-x86_64
+./install.sh          # System-wide (/usr/local/bin + udev rules)
+# or for immutable distros (Bazzite / Aurora / Silverblue):
+./install.sh --user   # User-local (~/.local/bin, no sudo required)
+```
+
+Unplug and replug your colorimeter after installing udev rules.
+
+### Build from Source on Nobara / Fedora Linux
+
+The included Nobara/Fedora installer builds the release binary from source, installs native dependencies via `dnf`, exports multi-size CRT amber icons, sets up the KDE Plasma / FreeDesktop launcher and Desktop shortcut, and installs udev rules for non-root USB access:
 
 ```bash
 git clone https://github.com/seancecolor/yutani.git
@@ -258,8 +288,13 @@ yutani/
 │       ├── usb.rs                  # libusb bus discovery for all supported VID:PIDs
 │       ├── spyder.rs               # Native hardware-verified SpyderX / SpyderX2 / SpyderPro driver
 │       └── session.rs              # Unified ColorimeterSession & async ColorimeterWorker (native + colorimeter-driver)
-├── install-nobara.sh               # Automated Nobara / Fedora installer & updater
-└── uninstall-nobara.sh             # Clean uninstaller (preserves ICC profiles)
+├── install.sh                      # Universal Linux installer (Rocky, Fedora, Ubuntu, Debian, Arch, Bazzite)
+├── install-nobara.sh               # Automated Nobara / Fedora source build & updater
+├── uninstall-nobara.sh             # Clean uninstaller (preserves ICC profiles)
+├── packaging/
+│   └── rpm/yutani.spec             # Cross-RPM spec (Rocky 9/10, Fedora, Nobara, openSUSE)
+└── .github/workflows/
+    └── release.yml                 # Automated Rocky 9 (.tar.gz + .rpm) & Ubuntu 22.04 (.deb) CI releases
 ```
 
 ---
