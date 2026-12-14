@@ -67,7 +67,7 @@ rm -f "${DESKTOP_DIR}/yutani.desktop"
 rm -f "${REAL_HOME}/Desktop/${APP_ID}.desktop"
 rm -f "${REAL_HOME}/Desktop/yutani.desktop"
 
-if [[ -f "/usr/local/bin/yutani" ]] || [[ -f "/usr/share/applications/${APP_ID}.desktop" ]] || [[ -f "/etc/udev/rules.d/60-yutani-spyder.rules" ]]; then
+if [[ -f "/usr/local/bin/yutani" ]] || [[ -f "/usr/share/applications/${APP_ID}.desktop" ]] || [[ -f "/etc/udev/rules.d/60-yutani-colorimeters.rules" ]] || [[ -f "/etc/udev/rules.d/60-yutani-spyder.rules" ]]; then
     echo "> Removing system-wide Yutani files & udev rules..."
     $SUDO_CMD rm -f "/usr/local/bin/yutani"
     $SUDO_CMD rm -f "/usr/share/applications/${APP_ID}.desktop"
@@ -80,7 +80,7 @@ if [[ -f "/usr/local/bin/yutani" ]] || [[ -f "/usr/share/applications/${APP_ID}.
     done
     $SUDO_CMD rm -f "/usr/share/pixmaps/yutani.png"
     $SUDO_CMD rm -f "/usr/share/pixmaps/${APP_ID}.png"
-    $SUDO_CMD rm -f "/etc/udev/rules.d/60-yutani-spyder.rules"
+    $SUDO_CMD rm -f "/etc/udev/rules.d/60-yutani-colorimeters.rules" "/etc/udev/rules.d/60-yutani-spyder.rules"
     $SUDO_CMD rm -f "/root/.local/bin/yutani" \
                     "/root/.local/share/applications/${APP_ID}.desktop" \
                     "/root/.local/share/applications/yutani.desktop" || true

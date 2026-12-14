@@ -3,14 +3,12 @@
 //! SpyderX-family protocol, independently reimplemented in Rust from
 //! publicly documented device behaviour (see docs/protocol-notes.md).
 
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use rusb::{Context as LibUsb, DeviceHandle, UsbContext};
 
-use super::known_model;
+use super::{known_instrument, DriverBackend};
 
 /// Bulk endpoints, per device descriptors.
 const EP_OUT: u8 = 0x01;
@@ -168,11 +166,21 @@ pub struct SpyderSession {
 }
 
 impl SpyderSession {
-    /// Open the first recognised Datacolor instrument, run `init`, `factory_cal`,
-    /// and `setup(v1)`, and return a ready-to-measure session.
-    pub fn open() -> Result<Self> {
-        let (handle, vid_pid, model_name) = open_first_with_name()?;
+    /// Open a specific libusb device already matched to a SpyderX-family PID.
+    pub(crate) fn open_usb_device(
+        device: &rusb::Device<LibUsb>,
+        vid_pid: (u16, u16),
+        model_name: &'static str,
+    ) -> Result<Self> {
+        let handle = open_and_claim(device, vid_pid, model_name)?;
+        Self::from_handle(handle, vid_pid, model_name)
+    }
 
+    fn from_handle(
+        handle: DeviceHandle<LibUsb>,
+        vid_pid: (u16, u16),
+        model_name: &'static str,
+    ) -> Result<Self> {
         for cmd_set in [CmdSet::SpyderX2, CmdSet::SpyderX] {
             let init_cmd = cmd_set.init_cmd();
             let init_resp = match transact(&handle, &init_cmd, cmd_set.init_resp_len()) {
@@ -423,244 +431,6 @@ impl SpyderSession {
     }
 }
 
-enum WorkerCmd {
-    Measure { token: u64, dark_averaging: bool },
-    CalibrateBlack,
-}
-
-enum WorkerReply {
-    Measured {
-        token: u64,
-        result: Result<XyzReading, String>,
-    },
-    BlackCalibrated(Result<[f64; 3], String>),
-}
-
-/// Non-blocking handle to a dedicated background thread owning a [`SpyderSession`].
-/// Keeps the Wayland / `egui` UI responsive at full frame rate during 714ms+ USB reads.
-pub struct SpyderWorker {
-    cmd_tx: Sender<WorkerCmd>,
-    reply_rx: Receiver<WorkerReply>,
-    in_flight: bool,
-    next_token: u64,
-    active_token: Option<u64>,
-    pub vid_pid: (u16, u16),
-    pub cmd_set: CmdSet,
-    pub model_name: &'static str,
-    pub firmware_version: String,
-    pub serial_number: String,
-    pub integration_ms: u16,
-    pub matrix: [[f64; 3]; 3],
-    pub secondary_matrix: [[f64; 3]; 3],
-    pub setup_off: [f64; 3],
-    pub secondary_setup_off: [f64; 3],
-    pub black_off: [f64; 3],
-    pub black_calibrated: bool,
-}
-
-impl SpyderWorker {
-    /// Open a [`SpyderSession`] on a dedicated background worker thread.
-    pub fn spawn() -> Result<Self> {
-        let (init_tx, init_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let (reply_tx, reply_rx) = mpsc::channel::<WorkerReply>();
-
-        thread::spawn(move || {
-            let mut session = match SpyderSession::open() {
-                Ok(s) => {
-                    let meta = (
-                        s.vid_pid,
-                        s.cmd_set,
-                        s.model_name,
-                        s.firmware_version.clone(),
-                        s.serial_number.clone(),
-                        s.integration_ms,
-                        s.matrix,
-                        s.secondary_matrix,
-                        s.setup_off,
-                        s.secondary_setup_off,
-                    );
-                    let _ = init_tx.send(Ok(meta));
-                    s
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("{e:#}")));
-                    return;
-                }
-            };
-
-            while let Ok(cmd) = cmd_rx.recv() {
-                match cmd {
-                    WorkerCmd::Measure {
-                        token,
-                        dark_averaging,
-                    } => {
-                        let result = session
-                            .measure_adaptive(dark_averaging)
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = reply_tx.send(WorkerReply::Measured { token, result });
-                    }
-                    WorkerCmd::CalibrateBlack => {
-                        let res = session.calibrate_black().map_err(|e| format!("{e:#}"));
-                        let _ = reply_tx.send(WorkerReply::BlackCalibrated(res));
-                    }
-                }
-            }
-        });
-
-        let (
-            vid_pid,
-            cmd_set,
-            model_name,
-            firmware_version,
-            serial_number,
-            integration_ms,
-            matrix,
-            secondary_matrix,
-            setup_off,
-            secondary_setup_off,
-        ) = init_rx
-            .recv()
-            .context("sensor worker thread terminated unexpectedly")?
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        Ok(Self {
-            cmd_tx,
-            reply_rx,
-            in_flight: false,
-            next_token: 0,
-            active_token: None,
-            vid_pid,
-            cmd_set,
-            model_name,
-            firmware_version,
-            serial_number,
-            integration_ms,
-            matrix,
-            secondary_matrix,
-            setup_off,
-            secondary_setup_off,
-            black_off: [0.0; 3],
-            black_calibrated: false,
-        })
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.in_flight
-    }
-
-    /// Invalidate any in-flight optical read from a previous UI screen (e.g. Live OSD Alignment)
-    /// and discard any already-queued replies so subsequent patch measurements never consume
-    /// stale data (such as a Peak White OSD reading being recorded as 0% Black).
-    pub fn cancel_pending(&mut self) {
-        self.active_token = None;
-        self.drain_stale();
-    }
-
-    /// Non-blocking drain of any completed replies belonging to canceled requests.
-    pub fn drain_stale(&mut self) {
-        if self.active_token.is_some() {
-            return;
-        }
-        while let Ok(reply) = self.reply_rx.try_recv() {
-            match reply {
-                WorkerReply::Measured { .. } => {
-                    self.in_flight = false;
-                }
-                WorkerReply::BlackCalibrated(res) => {
-                    self.in_flight = false;
-                    if let Ok(bcal) = res {
-                        self.black_off = bcal;
-                        self.black_calibrated = true;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Trigger a non-blocking optical measurement on the worker thread.
-    pub fn request_measure(&mut self, dark_averaging: bool) -> bool {
-        if self.active_token.is_none() {
-            self.drain_stale();
-        }
-        if self.in_flight {
-            return false;
-        }
-        self.next_token = self.next_token.wrapping_add(1);
-        let token = self.next_token;
-        if self
-            .cmd_tx
-            .send(WorkerCmd::Measure {
-                token,
-                dark_averaging,
-            })
-            .is_ok()
-        {
-            self.in_flight = true;
-            self.active_token = Some(token);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Poll for a completed optical measurement without blocking the UI thread.
-    pub fn poll_measure(&mut self) -> Option<Result<XyzReading, String>> {
-        if !self.in_flight {
-            return None;
-        }
-        match self.reply_rx.try_recv() {
-            Ok(WorkerReply::Measured { token, result }) => {
-                self.in_flight = false;
-                if self.active_token == Some(token) {
-                    self.active_token = None;
-                    Some(result)
-                } else {
-                    None
-                }
-            }
-            Ok(WorkerReply::BlackCalibrated(res)) => {
-                self.in_flight = false;
-                if let Ok(bcal) = res {
-                    self.black_off = bcal;
-                    self.black_calibrated = true;
-                }
-                None
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.in_flight = false;
-                self.active_token = None;
-                Some(Err(String::from("Spyder worker thread disconnected")))
-            }
-        }
-    }
-
-    /// Perform dark-current zeroing (`bcal`) on the worker thread.
-    pub fn calibrate_black_sync(&mut self) -> Result<[f64; 3], String> {
-        // Drain any stale in-flight reply first
-        if self.in_flight {
-            let _ = self.reply_rx.recv();
-            self.in_flight = false;
-            self.active_token = None;
-        }
-        self.cmd_tx
-            .send(WorkerCmd::CalibrateBlack)
-            .map_err(|_| String::from("Spyder worker thread disconnected"))?;
-        match self.reply_rx.recv() {
-            Ok(WorkerReply::BlackCalibrated(res)) => {
-                if let Ok(bcal) = res {
-                    self.black_off = bcal;
-                    self.black_calibrated = true;
-                }
-                res
-            }
-            Ok(WorkerReply::Measured { .. }) => Err(String::from("unexpected worker reply")),
-            Err(_) => Err(String::from("Spyder worker thread disconnected")),
-        }
-    }
-}
-
 fn parse_fw_and_serial(init_resp: &[u8]) -> (String, String) {
     if init_resp.len() >= 17 {
         let raw = String::from_utf8_lossy(&init_resp[5..17]).trim().to_string();
@@ -776,7 +546,33 @@ fn build_measure_frame(
     }
 }
 
-/// Find and open the first recognised Datacolor device on the bus.
+fn open_and_claim(
+    device: &rusb::Device<LibUsb>,
+    vid_pid: (u16, u16),
+    model_name: &'static str,
+) -> Result<DeviceHandle<LibUsb>> {
+    let (vid, pid) = vid_pid;
+    let handle = device.open().with_context(|| {
+        format!(
+            "could not open {vid:04x}:{pid:04x} \
+             (udev rule applied? try replugging the meter)"
+        )
+    })?;
+
+    // Detach any kernel driver (e.g. usbhid) that grabbed the interface.
+    handle
+        .set_auto_detach_kernel_driver(true)
+        .context("could not set kernel-driver auto-detach")?;
+
+    handle
+        .claim_interface(0)
+        .context("could not claim interface 0")?;
+
+    tracing::info!("opened {} ({vid:04x}:{pid:04x})", model_name);
+    Ok(handle)
+}
+
+/// Find and open the first recognised SpyderX-family Datacolor device on the bus.
 fn open_first_with_name() -> Result<(DeviceHandle<LibUsb>, (u16, u16), &'static str)> {
     let ctx = LibUsb::new().context("could not initialise libusb")?;
     let devices = ctx.devices().context("could not enumerate USB bus")?;
@@ -787,31 +583,18 @@ fn open_first_with_name() -> Result<(DeviceHandle<LibUsb>, (u16, u16), &'static 
             Err(_) => continue,
         };
         let (vid, pid) = (desc.vendor_id(), desc.product_id());
-        let Some(model_name) = known_model(vid, pid) else {
+        let Some(spec) = known_instrument(vid, pid) else {
             continue;
         };
+        if spec.backend != DriverBackend::NativeSpyderX {
+            continue;
+        }
 
-        let handle = device.open().with_context(|| {
-            format!(
-                "could not open {vid:04x}:{pid:04x} \
-                 (udev rule applied? try replugging the meter)"
-            )
-        })?;
-
-        // Detach any kernel driver (e.g. usbhid) that grabbed the interface.
-        handle
-            .set_auto_detach_kernel_driver(true)
-            .context("could not set kernel-driver auto-detach")?;
-
-        handle
-            .claim_interface(0)
-            .context("could not claim interface 0")?;
-
-        tracing::info!("opened {} ({vid:04x}:{pid:04x})", model_name);
-        return Ok((handle, (vid, pid), model_name));
+        let handle = open_and_claim(&device, (vid, pid), spec.name)?;
+        return Ok((handle, (vid, pid), spec.name));
     }
 
-    bail!("no recognised Datacolor colorimeter found — run `yutani detect` first")
+    bail!("no recognised SpyderX-family colorimeter found — run `yutani detect` first")
 }
 
 /// Send a command frame and read the response.

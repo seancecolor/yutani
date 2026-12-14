@@ -3,7 +3,7 @@
 # YUTANI WAYLAND DISPLAY PROFILER v1.0.6 — NOBARA / FEDORA LINUX INSTALLER
 # ==============================================================================
 # Builds and installs the Yutani binary, multi-size CRT Amber icons, KDE Plasma /
-# Wayland .desktop launcher, Desktop shortcut, and Datacolor Spyder USB udev rules.
+# Wayland .desktop launcher, Desktop shortcut, and USB colorimeter udev rules.
 # Works cleanly whether invoked as `./install-nobara.sh` or `sudo ./install-nobara.sh`.
 #
 # Usage:
@@ -14,7 +14,7 @@
 #   --system                 Install system-wide to /usr/local & /usr/share (default)
 #   --user                   Install user-local only (~/.local) without sudo
 #   --no-deps                Skip checking/installing Nobara dnf build packages
-#   --no-udev                Skip installing /etc/udev/rules.d/60-yutani-spyder.rules
+#   --no-udev                Skip installing /etc/udev/rules.d/60-yutani-colorimeters.rules
 #   --no-desktop-shortcut    Do not place a clickable launcher icon on ~/Desktop
 #   --no-build, --skip-build Use existing target/release/yutani without cargo build
 #   -h, --help               Show this help message
@@ -114,10 +114,10 @@ run_as_real_user() {
     fi
 }
 
-# In --update mode, skip dnf/udev steps if udev rule is already installed
+# In --update mode, skip dnf/udev steps if current udev rule is already installed
 if [[ "$UPDATE_MODE" -eq 1 ]]; then
     INSTALL_DEPS=0
-    if [[ -f "/etc/udev/rules.d/60-yutani-spyder.rules" ]]; then
+    if [[ -f "/etc/udev/rules.d/60-yutani-colorimeters.rules" ]]; then
         INSTALL_UDEV=0
     fi
 fi
@@ -335,18 +335,22 @@ if [[ "$SYSTEM_INSTALL" -eq 1 ]] && command -v restorecon >/dev/null 2>&1; then
 fi
 
 # ------------------------------------------------------------------------------
-# 4. Install Datacolor SpyderX / SpyderX2 / SpyderPro 2024 USB udev Rules
+# 4. Install USB & HID Colorimeter udev Rules (Datacolor, X-Rite, Hughski, HCFR)
 # ------------------------------------------------------------------------------
 if [[ "$INSTALL_UDEV" -eq 1 ]]; then
-    UDEV_DEST="/etc/udev/rules.d/60-yutani-spyder.rules"
-    echo "${amber}> Installing USB udev rules for SpyderX2 (085c:0a0a) & SpyderPro (085c:0a0b) to ${UDEV_DEST}...${reset}"
-    $SUDO_CMD install -m 0644 "${SCRIPT_DIR}/assets/60-yutani-spyder.rules" "$UDEV_DEST"
+    UDEV_DEST="/etc/udev/rules.d/60-yutani-colorimeters.rules"
+    echo "${amber}> Installing USB/HID colorimeter udev rules to ${UDEV_DEST}...${reset}"
+    $SUDO_CMD rm -f "/etc/udev/rules.d/60-yutani-spyder.rules"
+    $SUDO_CMD install -m 0644 "${SCRIPT_DIR}/assets/60-yutani-colorimeters.rules" "$UDEV_DEST"
     if command -v restorecon >/dev/null 2>&1; then
         $SUDO_CMD restorecon -F "$UDEV_DEST" >/dev/null 2>&1 || true
     fi
     if command -v udevadm >/dev/null 2>&1; then
         $SUDO_CMD udevadm control --reload-rules
-        $SUDO_CMD udevadm trigger --subsystem-match=usb --attr-match=idVendor=085c || true
+        for vid in 085c 0765 0971 273f 04db; do
+            $SUDO_CMD udevadm trigger --subsystem-match=usb --attr-match="idVendor=${vid}" || true
+        done
+        $SUDO_CMD udevadm trigger --subsystem-match=hidraw || true
     fi
 fi
 
@@ -393,7 +397,7 @@ if [[ -n "$DESKTOP_FILE" ]] && [[ -f "$DESKTOP_FILE" ]]; then
     echo "  Desktop  : ${DESKTOP_FILE}"
 fi
 if [[ "$INSTALL_UDEV" -eq 1 ]]; then
-    echo "  USB Rule : /etc/udev/rules.d/60-yutani-spyder.rules (reloaded)"
+    echo "  USB Rule : /etc/udev/rules.d/60-yutani-colorimeters.rules (reloaded)"
 fi
 echo ""
 echo "You can now launch 'Yutani Display Profiler' directly from your Nobara"

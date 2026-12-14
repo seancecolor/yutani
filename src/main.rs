@@ -1,9 +1,9 @@
-// Copyright 2026 <Visitant Media LLC>
+// Copyright 2026 Visitant Media LLC
 // Yutani - Building Better Color profiles
 
 mod driver;
-mod icc;
 mod gui;
+mod icc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -17,12 +17,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Scan USB and HID buses for supported colorimeters
     Detect {
         #[arg(long)]
         all: bool,
     },
-    Probe,
+    /// Probe a connected colorimeter and take a diagnostic sample reading
+    Probe {
+        /// Optional device key (e.g. spyderx2, spyderpro, spyder5, i1d2, smile, huey, colorhug, i1d3, dtp94, hcfr)
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Take a spot measurement and generate a baseline ICC profile
     Calibrate {
+        /// Optional colorimeter key (defaults to first detected instrument)
+        #[arg(long)]
+        device: Option<String>,
         /// Display model target (pa32ucdm, pa279crv, mq16ahe)
         #[arg(short, long, default_value = "pa32ucdm")]
         display: String,
@@ -66,8 +76,9 @@ fn main() -> Result<()> {
     if let Some(cmd) = cli.command {
         match cmd {
             Command::Detect { all } => driver::detect(all)?,
-            Command::Probe => driver::spyder::probe()?,
+            Command::Probe { device } => driver::ColorimeterSession::probe(device.as_deref())?,
             Command::Calibrate {
+                device,
                 display,
                 gamut,
                 gamma,
@@ -90,22 +101,35 @@ fn main() -> Result<()> {
                     target_gamut.display_label(),
                     eotf.display_label()
                 );
-                match driver::spyder::SpyderSession::open() {
-                    Ok(session) => {
+                match driver::ColorimeterSession::open(device.as_deref()) {
+                    Ok(mut session) => {
+                        let meta = session.metadata();
+                        let apply_ccmx = !no_ccmx && meta.backend.is_native_spyderx();
                         let raw_reading = session.measure_adaptive(true)?;
-                        let reading = if no_ccmx {
-                            raw_reading
-                        } else {
+                        let reading = if apply_ccmx {
                             raw_reading.apply_ccmx(target_display.ccmx_matrix())
+                        } else {
+                            raw_reading
                         };
                         let (x, y, lum) = reading.to_xyy();
+                        let ccmx_label = if apply_ccmx {
+                            target_display.ccmx_label()
+                        } else if no_ccmx {
+                            "OFF"
+                        } else {
+                            "OFF (built-in CCMX is SpyderX-only)"
+                        };
+                        println!(
+                            "Instrument: {} ({:04x}:{:04x}, {})",
+                            meta.model_name, meta.vid_pid.0, meta.vid_pid.1, meta.protocol_name
+                        );
                         println!(
                             "Measured current screen: {:.3} cd/m² (CIE xy = {:.4}, {:.4}, samples = {}, CCMX = {})",
                             lum,
                             x,
                             y,
                             reading.sample_count,
-                            if no_ccmx { "OFF" } else { target_display.ccmx_label() }
+                            ccmx_label
                         );
                         let white_lum = if lum > 5.0 {
                             lum

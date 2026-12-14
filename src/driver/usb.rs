@@ -1,47 +1,59 @@
-// Copyright 2026 <you> — Apache License, Version 2.0 (same terms as mod.rs)
+// Copyright 2026 Visitant Media LLC — Apache License, Version 2.0 (same terms as mod.rs)
 
-//! Discovery of vendor-class USB instruments (non-HID).
-//!
-//! The SpyderX/SpyderX2/Spyder(2024) family exposes a single
-//! vendor-specific interface (class 0xff) with two bulk endpoints
-//! (0x01 OUT, 0x81 IN) rather than HID reports, so it must be
-//! enumerated and driven via libusb.
+//! Discovery of USB colorimeter instruments via `libusb` (`rusb`).
 
 use anyhow::{Context as _, Result};
 use rusb::{Context as LibUsb, UsbContext};
 
-use super::DATACOLOR_VID;
+use super::{known_instrument, DATACOLOR_VID};
 
-/// Scan the USB bus for Datacolor vendor-class instruments.
+/// Scan the USB bus for all recognised colorimeter instruments (plus any
+/// unrecognised Datacolor `085c:*` devices for diagnostic visibility).
 ///
-/// Returns how many were found. Each is printed with its interface
-/// and endpoint layout — useful reference material while mapping the
-/// measurement protocol (log it into docs/protocol-notes.md).
-pub fn detect_usb() -> Result<usize> {
-let ctx = LibUsb::new().context("could not initialise libusb")?;
+/// Returns the `(vid, pid)` pairs found.
+pub fn detect_usb() -> Result<Vec<(u16, u16)>> {
+    let ctx = LibUsb::new().context("could not initialise libusb")?;
 
-    let mut found = 0usize;
+    let mut found = Vec::new();
 
     for device in ctx.devices()?.iter() {
         let desc = match device.device_descriptor() {
             Ok(d) => d,
             Err(_) => continue,
         };
-        if desc.vendor_id() != DATACOLOR_VID {
+        let vid = desc.vendor_id();
+        let pid = desc.product_id();
+
+        let spec = known_instrument(vid, pid);
+        if spec.is_none() && vid != DATACOLOR_VID {
             continue;
         }
 
-        found += 1;
+        found.push((vid, pid));
 
-        let model = super::known_model(desc.vendor_id(), desc.product_id())
-            .unwrap_or("unknown Datacolor instrument");
+        let (model, key, backend_desc, status_tag) = match spec {
+            Some(s) => (
+                s.name,
+                s.key,
+                s.backend.label(),
+                if s.experimental {
+                    "experimental (emulation-tested)"
+                } else {
+                    "hardware-verified"
+                },
+            ),
+            None => (
+                "unknown Datacolor instrument",
+                "unknown",
+                "unrecognised",
+                "unsupported PID",
+            ),
+        };
 
         println!("  {model}");
-        println!(
-            "    VID:PID       {:04x}:{:04x}",
-            desc.vendor_id(),
-            desc.product_id()
-        );
+        println!("    CLI key       {key}");
+        println!("    VID:PID       {vid:04x}:{pid:04x}");
+        println!("    Driver        {backend_desc} [{status_tag}]");
         println!(
             "    USB bus/dev   {:03}/{:03}",
             device.bus_number(),

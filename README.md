@@ -18,14 +18,15 @@
 
 ---
 
-**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives Datacolor SpyderX-family colorimeters directly over USB via `libusb`—with no ArgyllCMS or X11 dependencies—and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
+**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives USB colorimeters directly via `libusb`—with no ArgyllCMS or X11 dependencies—combining Yutani's hardware-verified native Datacolor SpyderX/SpyderX2/SpyderPro (2024) driver with multi-vendor colorimeter drivers from [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs), and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
 
 ## Features
 
-- **Native USB Colorimeter Driver (`rusb`)**
-  - Independently reimplemented Rust protocol for Datacolor **SpyderX**, **SpyderX2**, and **SpyderPro (2024)** over vendor-class bulk USB (see [`docs/protocol-notes.md`](docs/protocol-notes.md)).
-  - Asynchronous background worker thread (`SpyderWorker`) keeps the UI responsive during 714 ms+ optical integration reads.
-  - **Cap-on dark-current zeroing (`bcal`)** with stray-light rejection and **adaptive dark-patch averaging** (3-sample averaging on shadow patches where raw counts &le; 35).
+- **Native &amp; Multi-Vendor USB Colorimeter Drivers (`rusb` + `colorimeter-driver`)**
+  - **Hardware-Verified Native Driver**: Independently reimplemented Rust protocol for Datacolor **SpyderX**, **SpyderX2**, and **SpyderPro (2024)** over vendor-class bulk USB (see [`docs/protocol-notes.md`](docs/protocol-notes.md)).
+  - **Expanded Multi-Vendor Support** *(via [`colorimeter-driver`](https://github.com/swick/colorimeters-rs), emulation-tested / experimental)*: Datacolor **Spyder3 / Spyder4 / Spyder5**, X-Rite **ColorMunki Smile**, **DTP92 / DTP94**, **i1Display Pro (i1d3)**, GretagMacbeth **i1Display 1 / 2**, Pantone **Huey**, Hughski **ColorHug / ColorHug2**, and **HCFR**.
+  - Asynchronous background worker thread (`ColorimeterWorker`) keeps the UI responsive during long optical integration reads.
+  - **Cap-on dark-current zeroing (`bcal`)** with stray-light rejection on SpyderX-family meters and **adaptive dark-patch averaging** (3-sample averaging on shadow patches).
 - **Precision Patch Generation &amp; OLED Protection**
   - **10-bit/12-bit Spatio-Temporal FRC Dithering**: 4&times;4 Bayer spatial + frame-phase-shifted micro-grid inside the 240&times;240 px sensor aperture eliminates 8-bit quantization error on fractional shadow/shoulder stimuli (`2%`, `4%`, `6%`, `8%`, `15%`, `95%`, `98%`).
   - **Windowed 10% APL Mode**: Prevents Auto Brightness Limiter (ABL) luminance drift on self-emissive OLED and QD-OLED panels.
@@ -58,11 +59,29 @@
 
 ### Colorimeters
 
-| Instrument | USB VID:PID | Protocol | Hardware Verified |
-| :--- | :---: | :---: | :---: |
-| Datacolor SpyderX | `085c:0a00` | SpyderX | Implemented |
-| Datacolor SpyderX2 Elite / Ultra | `085c:0a0a` | SpyderX2 | Verified (FW `5.50`) |
-| Datacolor Spyder / SpyderPro (2024) | `085c:0a0b` | SpyderX2 | Verified (FW `6.00`) |
+| Instrument | CLI Key | USB VID:PID | Driver Backend | Status |
+| :--- | :---: | :---: | :--- | :--- |
+| Datacolor SpyderX | `spyderx` | `085c:0a00` | Native Yutani (`spyder`) | Implemented |
+| Datacolor SpyderX2 Elite / Ultra | `spyderx2` | `085c:0a0a` | Native Yutani (`spyder`) | **Verified (FW `5.50`)** |
+| Datacolor Spyder / SpyderPro (2024) | `spyderpro` | `085c:0a0b` | Native Yutani (`spyder`) | **Verified (FW `6.00`)** |
+| Datacolor Spyder3 | `spyder3` | `085c:0300` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
+| Datacolor Spyder4 | `spyder4` | `085c:0400` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
+| Datacolor Spyder5 | `spyder5` | `085c:0500` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
+| X-Rite ColorMunki Smile | `smile` | `0765:6003` | `colorimeter-driver` (`i1disp`) | Experimental (emulation-tested) |
+| GretagMacbeth i1Display 1 / 2 | `i1d2` | `0971:2003` | `colorimeter-driver` (`i1disp`) | Experimental (emulation-tested) |
+| Pantone Huey | `huey` | `0971:2005` | `colorimeter-driver` (`huey`) | Experimental (emulation-tested) |
+| Hughski ColorHug | `colorhug` | `273f:1001` | `colorimeter-driver` (`colorhug`) | Experimental (emulation-tested) |
+| Hughski ColorHug2 | `colorhug2` | `273f:1004` | `colorimeter-driver` (`colorhug`) | Experimental (emulation-tested) |
+| X-Rite DTP92 | `dtp92` | `0765:d092` | `colorimeter-driver` (`dtp92`) | Experimental (emulation-tested) |
+| X-Rite DTP94 | `dtp94` | `0765:d094` | `colorimeter-driver` (`dtp92`) | Experimental (emulation-tested) |
+| HCFR Colorimeter | `hcfr` | `04db:005b` | `colorimeter-driver` (`hcfr`) | Experimental (emulation-tested) |
+| X-Rite / Calibrite i1Display Pro | `i1d3` | `0765:5020` | `colorimeter-driver` (`i1d3`) | Experimental *(unlocked units only)* |
+| Calibrite Display Pro / Plus HL | `i1d3-hl` | `0765:5021` | `colorimeter-driver` (`i1d3`) | Experimental *(unlocked units only)* |
+
+> **Notes on experimental drivers:**
+> - All non-SpyderX backends are provided by the upstream [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs) crate and were validated against its ArgyllCMS emulator test suite rather than physical hardware; real-world feedback and bug reports are welcome.
+> - **i1Display Pro / Calibrite (`i1d3`) caveat:** Upstream `colorimeter-driver` does not yet implement the OEM challenge-response unlock sequence, so retail units that power up locked will report `LOCKED` until upstream adds unlock support.
+> - Built-in panel CCMX matrices are tuned for SpyderX-family sensors and are automatically disabled for other meters in CLI mode (and off by default in GUI mode).
 
 ### Built-in Display Presets
 
@@ -95,7 +114,7 @@ cd yutani
 ./install-nobara.sh --system               # Install system-wide to /usr/local & /usr/share (default)
 ./install-nobara.sh --user                 # Install user-local only (~/.local) without sudo
 ./install-nobara.sh --no-deps              # Skip dnf build dependency checks
-./install-nobara.sh --no-udev              # Skip installing /etc/udev/rules.d/60-yutani-spyder.rules
+./install-nobara.sh --no-udev              # Skip installing /etc/udev/rules.d/60-yutani-colorimeters.rules
 ./install-nobara.sh --no-desktop-shortcut  # Do not create a ~/Desktop launcher
 ./install-nobara.sh --skip-build           # Install existing target/release/yutani without rebuilding
 ```
@@ -122,15 +141,15 @@ You will need a Rust toolchain (`cargo` / `rustc`) and the development headers f
 
 #### 2. Install USB udev rules
 
-Grant non-root desktop session access (`uaccess`) to Datacolor Spyder instruments:
+Grant non-root desktop session access (`uaccess`) to supported USB/HID colorimeters:
 
 ```bash
-sudo install -m 0644 assets/60-yutani-spyder.rules /etc/udev/rules.d/60-yutani-spyder.rules
+sudo install -m 0644 assets/60-yutani-colorimeters.rules /etc/udev/rules.d/60-yutani-colorimeters.rules
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=085c
+sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw
 ```
 
-Unplug and replug your Spyder colorimeter after installing the rule.
+Unplug and replug your colorimeter after installing the rule.
 
 #### 3. Build and run
 
@@ -170,8 +189,9 @@ Yutani also provides diagnostic and spot-profiling subcommands:
 yutani detect
 yutani detect --all
 
-# Run a full init -> factory_cal -> setup -> measure handshake and hex dump
+# Probe the connected colorimeter (full hex dump on SpyderX-family; metadata + sample on others)
 yutani probe
+yutani probe --device colorhug
 
 # Take a spot measurement and generate a baseline ICC profile
 yutani calibrate \
@@ -179,8 +199,8 @@ yutani calibrate \
   --gamut rec709 \
   --gamma 2.4
 
-# Use pure power-law gamma or IEC sRGB curve, or disable CCMX
-yutani calibrate --display pa279crv --gamut p3 --gamma 2.2 --pure-power
+# Target a specific colorimeter when multiple instruments are connected
+yutani calibrate --device smile --display pa279crv --gamut p3 --gamma 2.2 --pure-power
 yutani calibrate --display mq16ahe --gamut rec709 --srgb --no-ccmx
 
 # Export the built-in Yutani CRT icon as a standalone PNG
@@ -196,7 +216,7 @@ Set `RUST_LOG=yutani=debug` to enable verbose driver and calibration logging.
 ```text
 yutani/
 ├── assets/
-│   ├── 60-yutani-spyder.rules      # udev rules for SpyderX / SpyderX2 / SpyderPro (085c)
+│   ├── 60-yutani-colorimeters.rules # udev rules for all supported USB/HID colorimeters
 │   ├── yutani.calibration.desktop  # FreeDesktop / KDE Plasma application launcher
 │   └── yutani.svg                  # Scalable CRT amber & CIE gamut icon
 ├── docs/
@@ -206,9 +226,10 @@ yutani/
 │   ├── gui.rs                      # MU-TH-UR 6000 egui/wgpu UI, FRC patch renderer, graphs & workflows
 │   ├── icc.rs                      # BT.1886/EOTF math, PCHIP 3x1024 VCGT solver, CIEDE2000 & lcms2 writer
 │   └── driver/
-│       ├── mod.rs                  # Device registry and HID/USB detection
-│       ├── usb.rs                  # Vendor-class libusb discovery
-│       └── spyder.rs               # SpyderX-family protocol driver & async SpyderWorker
+│       ├── mod.rs                  # Multi-vendor instrument registry and USB/HID detection
+│       ├── usb.rs                  # libusb bus discovery for all supported VID:PIDs
+│       ├── spyder.rs               # Native hardware-verified SpyderX / SpyderX2 / SpyderPro driver
+│       └── session.rs              # Unified ColorimeterSession & async ColorimeterWorker (native + colorimeter-driver)
 ├── install-nobara.sh               # Automated Nobara / Fedora installer & updater
 └── uninstall-nobara.sh             # Clean uninstaller (preserves ICC profiles)
 ```
@@ -217,8 +238,9 @@ yutani/
 
 ## Protocol Notes &amp; Attribution
 
-Yutani's SpyderX-family USB driver is an independent Rust reimplementation documented in [`docs/protocol-notes.md`](docs/protocol-notes.md), informed by publicly documented reverse-engineering notes from the [PsyCalibrator](https://github.com/yangzhangpsy/PsyCalibrator) project and corroborated directly against SpyderX2 (`085c:0a0a`) and SpyderPro 2024 (`085c:0a0b`) hardware. Yutani contains no code from third-party calibration tools.
+- Yutani's native SpyderX-family USB driver (`src/driver/spyder.rs`) is an independent Rust reimplementation documented in [`docs/protocol-notes.md`](docs/protocol-notes.md), informed by publicly documented reverse-engineering notes from the [PsyCalibrator](https://github.com/yangzhangpsy/PsyCalibrator) project and corroborated directly against SpyderX2 (`085c:0a0a`) and SpyderPro 2024 (`085c:0a0b`) hardware.
+- Additional multi-vendor colorimeter backends (Spyder3/4/5, ColorMunki Smile, i1Display 1/2, Huey, ColorHug/ColorHug2, DTP92/DTP94, HCFR, and experimental i1d3) are integrated via an external Cargo dependency on [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs) (`colorimeter-driver`). Note that upstream `colorimeters-rs` does not currently specify a license file in its repository.
 
 ## License
 
-Licensed under the **Apache License, Version 2.0**. Copyright &copy; 2026 Visitant Media LLC.
+Yutani's own source code is licensed under the **Apache License, Version 2.0**. Copyright &copy; 2026 Visitant Media LLC.

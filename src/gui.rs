@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::driver::spyder::{CmdSet, SpyderWorker, XyzReading};
+use crate::driver::{ColorimeterWorker, XyzReading};
 use crate::icc::{
     bt1886_params, ciede2000, compute_vcgt_tables, eotf_target_luminance,
     evaluate_grayscale_de00, evaluate_verification_patch_de00, generate_profile_from_measurements,
@@ -1234,7 +1234,7 @@ fn format_reading_detail(r: &XyzReading) -> String {
 /// and session event history as a plain-text file suitable for sharing/debugging.
 #[allow(clippy::too_many_arguments)]
 fn build_complete_debug_log(
-    session: Option<&SpyderWorker>,
+    session: Option<&ColorimeterWorker>,
     wayland_env_status: &str,
     status_log: &str,
     display_target: DisplayTarget,
@@ -1315,43 +1315,62 @@ fn build_complete_debug_log(
     if let Some(s) = session {
         let _ = writeln!(
             out,
-            "Instrument          : {} [{:04x}:{:04x}] (CmdSet: {})",
+            "Instrument          : {} [key={} // {:04x}:{:04x}] (Protocol: {} // Backend: {})",
             s.model_name,
+            s.key,
             s.vid_pid.0,
             s.vid_pid.1,
-            s.cmd_set.name()
+            s.protocol_name,
+            s.backend.label()
+        );
+        let _ = writeln!(
+            out,
+            "Driver Status       : {}",
+            if s.experimental {
+                "experimental (emulation-tested via colorimeter-driver)"
+            } else {
+                "hardware-verified native"
+            }
         );
         let _ = writeln!(
             out,
             "Firmware / Serial   : FW={} // SN={}",
             s.firmware_version, s.serial_number
         );
-        let _ = writeln!(out, "Integration Time    : {} ms", s.integration_ms);
-        let _ = writeln!(
-            out,
-            "Factory setup_off   : {:?} (secondary: {:?})",
-            s.setup_off, s.secondary_setup_off
-        );
-        let _ = writeln!(
-            out,
-            "Dark Calibration    : calibrated={} // black_off={:?}",
-            s.black_calibrated, s.black_off
-        );
-        let _ = writeln!(out, "Primary 3x3 Matrix (sensor -> CIE XYZ):");
-        for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.matrix.iter()) {
+        if s.integration_ms > 0 {
+            let _ = writeln!(out, "Integration Time    : {} ms", s.integration_ms);
+        }
+        if s.supports_dark_cal {
             let _ = writeln!(
                 out,
-                "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
-                row[0], row[1], row[2]
+                "Factory setup_off   : {:?} (secondary: {:?})",
+                s.setup_off, s.secondary_setup_off
+            );
+            let _ = writeln!(
+                out,
+                "Dark Calibration    : calibrated={} // black_off={:?}",
+                s.black_calibrated, s.black_off
             );
         }
-        let _ = writeln!(out, "Secondary 3x3 Matrix:");
-        for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.secondary_matrix.iter()) {
-            let _ = writeln!(
-                out,
-                "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
-                row[0], row[1], row[2]
-            );
+        if s.has_matrix {
+            let _ = writeln!(out, "Primary 3x3 Matrix (sensor -> CIE XYZ):");
+            for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.matrix.iter()) {
+                let _ = writeln!(
+                    out,
+                    "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
+                    row[0], row[1], row[2]
+                );
+            }
+        }
+        if s.has_secondary_matrix {
+            let _ = writeln!(out, "Secondary 3x3 Matrix:");
+            for (lbl, row) in ["X", "Y", "Z"].iter().zip(s.secondary_matrix.iter()) {
+                let _ = writeln!(
+                    out,
+                    "  {lbl}: [{:+.8}, {:+.8}, {:+.8}]",
+                    row[0], row[1], row[2]
+                );
+            }
         }
     } else {
         let _ = writeln!(out, "Instrument          : OFFLINE / NOT CONNECTED");
@@ -2556,7 +2575,7 @@ struct CalibratedProfileState {
 }
 
 struct YutaniApp {
-    session: Option<SpyderWorker>,
+    session: Option<ColorimeterWorker>,
     started_at: Instant,
     event_log: Vec<String>,
     status_log: String,
@@ -2696,17 +2715,28 @@ impl YutaniApp {
     }
 
     fn connect_sensor(&mut self) {
-        match SpyderWorker::spawn() {
+        match ColorimeterWorker::spawn() {
             Ok(s) => {
+                let int_part = if s.integration_ms > 0 {
+                    format!(" // INT: {} ms", s.integration_ms)
+                } else {
+                    String::new()
+                };
+                let exp_part = if s.experimental {
+                    " [EXPERIMENTAL]"
+                } else {
+                    ""
+                };
                 self.status_log = format!(
-                    "ONLINE (ASYNC WORKER): {} [{:04x}:{:04x} // {}] // FW: {} // SN: {} // INT: {} ms",
+                    "ONLINE (ASYNC WORKER): {} [{:04x}:{:04x} // {}] // FW: {} // SN: {}{}{}",
                     s.model_name,
                     s.vid_pid.0,
                     s.vid_pid.1,
-                    s.cmd_set.name(),
+                    s.protocol_name,
                     s.firmware_version,
                     s.serial_number,
-                    s.integration_ms
+                    int_part,
+                    exp_part
                 );
                 self.push_log(self.status_log.clone());
                 self.session = Some(s);
@@ -3054,11 +3084,13 @@ impl eframe::App for YutaniApp {
 
                     if let Some(s) = &self.session {
                         ui.add_space(4.0);
-                        ui.label(format!(
-                            "PRIMARY MAT Y  : [{:+.6}, {:+.6}, {:+.6}] (setup_off = {:?})",
-                            s.matrix[1][0], s.matrix[1][1], s.matrix[1][2], s.setup_off
-                        ));
-                        if s.cmd_set == CmdSet::SpyderX2 {
+                        if s.has_matrix {
+                            ui.label(format!(
+                                "PRIMARY MAT Y  : [{:+.6}, {:+.6}, {:+.6}] (setup_off = {:?})",
+                                s.matrix[1][0], s.matrix[1][1], s.matrix[1][2], s.setup_off
+                            ));
+                        }
+                        if s.has_secondary_matrix {
                             ui.label(format!(
                                 "SECONDARY MAT Y: [{:+.6}, {:+.6}, {:+.6}] (sec_off = {:?})",
                                 s.secondary_matrix[1][0],
@@ -3067,7 +3099,9 @@ impl eframe::App for YutaniApp {
                                 s.secondary_setup_off
                             ));
                         }
-                        let bcal_str = if s.black_calibrated {
+                        let bcal_str = if !s.supports_dark_cal {
+                            String::from("FACTORY / INTERNAL (AUTOMATIC — CAP-ON ZEROING NOT REQUIRED)")
+                        } else if s.black_calibrated {
                             format!(
                                 "ZEROED (CAP-ON VERIFIED) // bcal = [{:.2}, {:.2}, {:.2}] counts",
                                 s.black_off[0], s.black_off[1], s.black_off[2]
@@ -3076,6 +3110,12 @@ impl eframe::App for YutaniApp {
                             String::from("UNCALIBRATED (FACTORY SETUP_OFF ONLY — CLOSE LENS CAP & CLICK ZERO DARK OFFSET)")
                         };
                         ui.label(format!("DARK OFFSET    : {bcal_str}"));
+                        if s.experimental {
+                            ui.label(format!(
+                                "DRIVER NOTE    : {} via colorimeter-driver (experimental / emulation-tested)",
+                                s.backend.label()
+                            ));
+                        }
                     }
 
                     ui.add_space(8.0);
@@ -3188,7 +3228,13 @@ impl eframe::App for YutaniApp {
                         }
 
                         if self.session.is_some() {
-                            if ui.button(" [ ZERO DARK OFFSET (CAP ON) ] ").clicked() {
+                            if self
+                                .session
+                                .as_ref()
+                                .map(|s| s.supports_dark_cal)
+                                .unwrap_or(false)
+                                && ui.button(" [ ZERO DARK OFFSET (CAP ON) ] ").clicked()
+                            {
                                 let bcal_res = self
                                     .session
                                     .as_mut()
@@ -3321,16 +3367,23 @@ impl eframe::App for YutaniApp {
                             "  CIE 1931 XYZ  : X = {:.4}, Y = {:.4}, Z = {:.4}",
                             r.x, r.y, r.z
                         ));
-                        ui.label(format!(
-                            "  Raw Counts    : R={} G={} B={} (Net: {:.1}, {:.1}, {:.1}) | Sec Raw={:?}",
-                            r.raw_counts[0],
-                            r.raw_counts[1],
-                            r.raw_counts[2],
-                            r.net_counts[0],
-                            r.net_counts[1],
-                            r.net_counts[2],
-                            r.secondary_raw_counts
-                        ));
+                        if self
+                            .session
+                            .as_ref()
+                            .map(|s| s.has_raw_counts)
+                            .unwrap_or(false)
+                        {
+                            ui.label(format!(
+                                "  Raw Counts    : R={} G={} B={} (Net: {:.1}, {:.1}, {:.1}) | Sec Raw={:?}",
+                                r.raw_counts[0],
+                                r.raw_counts[1],
+                                r.raw_counts[2],
+                                r.net_counts[0],
+                                r.net_counts[1],
+                                r.net_counts[2],
+                                r.secondary_raw_counts
+                            ));
+                        }
                     }
                 });
 
@@ -3841,12 +3894,12 @@ impl eframe::App for YutaniApp {
                         } else {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             self.status_log =
-                                String::from("MEASUREMENT ERROR: Spyder worker disconnected");
+                                String::from("MEASUREMENT ERROR: Colorimeter worker disconnected");
                             self.phase = AppPhase::Dashboard;
                         }
                     } else {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                        self.status_log = String::from("MEASUREMENT ERROR: Spyder session offline");
+                        self.status_log = String::from("MEASUREMENT ERROR: Colorimeter session offline");
                         self.phase = AppPhase::Dashboard;
                     }
                 } else {
@@ -3854,7 +3907,7 @@ impl eframe::App for YutaniApp {
                     let poll_res = if let Some(s) = &mut self.session {
                         s.poll_measure()
                     } else {
-                        Some(Err(String::from("Spyder session disconnected")))
+                        Some(Err(String::from("Colorimeter session disconnected")))
                     };
 
                     match poll_res {

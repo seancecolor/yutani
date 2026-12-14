@@ -1,0 +1,38 @@
+# Yutani Wayland Display Profiler — USB & HID permissions for supported colorimeters
+# Installed to /etc/udev/rules.d/60-yutani-colorimeters.rules on Nobara / Fedora Linux.
+# Grants non-root access to the active desktop session via systemd-logind uaccess.
+
+# --- Datacolor SpyderX / SpyderX2 / SpyderPro (2024) ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0a00", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0a0a", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0a0b", MODE="0660", TAG+="uaccess"
+
+# --- Datacolor Legacy Spyder3 / Spyder4 / Spyder5 ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0300", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0400", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="085c", ATTR{idProduct}=="0500", MODE="0660", TAG+="uaccess"
+
+# --- X-Rite / Calibrite i1Display Pro / ColorMunki Display / Display HL (i1d3) ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="5020", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="5021", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0765", ATTRS{idProduct}=="5020", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0765", ATTRS{idProduct}=="5021", MODE="0660", TAG+="uaccess"
+
+# --- X-Rite ColorMunki Smile, DTP92, DTP94 ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="6003", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="d092", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="d094", MODE="0660", TAG+="uaccess"
+
+# --- GretagMacbeth i1Display 1/2 & Pantone Huey ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="0971", ATTR{idProduct}=="2003", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0971", ATTR{idProduct}=="2005", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0971", ATTRS{idProduct}=="2005", MODE="0660", TAG+="uaccess"
+
+# --- Hughski ColorHug & ColorHug2 ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="273f", ATTR{idProduct}=="1001", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="273f", ATTR{idProduct}=="1004", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="273f", ATTRS{idProduct}=="1001", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="273f", ATTRS{idProduct}=="1004", MODE="0660", TAG+="uaccess"
+
+# --- HCFR Colorimeter ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="04db", ATTR{idProduct}=="005b", MODE="0660", TAG+="uaccess"
