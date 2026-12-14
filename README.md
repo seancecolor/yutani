@@ -69,6 +69,7 @@
 | Datacolor Spyder5 | `spyder5` | `085c:0500` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
 | X-Rite ColorMunki Smile | `smile` | `0765:6003` | `colorimeter-driver` (`i1disp`) | Experimental (emulation-tested) |
 | GretagMacbeth i1Display 1 / 2 | `i1d2` | `0971:2003` | `colorimeter-driver` (`i1disp`) | Experimental (emulation-tested) |
+| Sequel Imaging MonacoOPTIX | `monaco` | `0670:0001` | `colorimeter-driver` (`i1disp`) | Experimental (emulation-tested) |
 | Pantone Huey | `huey` | `0971:2005` | `colorimeter-driver` (`huey`) | Experimental (emulation-tested) |
 | Hughski ColorHug | `colorhug` | `273f:1001` | `colorimeter-driver` (`colorhug`) | Experimental (emulation-tested) |
 | Hughski ColorHug2 | `colorhug2` | `273f:1004` | `colorimeter-driver` (`colorhug`) | Experimental (emulation-tested) |

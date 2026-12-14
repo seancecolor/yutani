@@ -175,6 +175,14 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         experimental: true,
     },
     InstrumentSpec {
+        key: "monaco",
+        vid: 0x0670,
+        pid: 0x0001,
+        name: "Sequel Imaging MonacoOPTIX",
+        backend: DriverBackend::I1Disp,
+        experimental: true,
+    },
+    InstrumentSpec {
         key: "huey",
         vid: 0x0971,
         pid: 0x2005,
@@ -385,6 +393,7 @@ mod tests {
         assert_eq!(instrument_by_key("spyd2").unwrap().pid, 0x0300);
         assert_eq!(instrument_by_key("colorhug2").unwrap().vid, 0x273f);
         assert_eq!(instrument_by_key("i1d3-hl").unwrap().pid, 0x5021);
+        assert_eq!(instrument_by_key("monaco").unwrap().vid, 0x0670);
         assert!(instrument_by_key("nonexistent").is_none());
     }
 }

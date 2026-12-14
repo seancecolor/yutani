@@ -23,8 +23,9 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="6003", MODE="0660", 
 SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="d092", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0765", ATTR{idProduct}=="d094", MODE="0660", TAG+="uaccess"
 
-# --- GretagMacbeth i1Display 1/2 & Pantone Huey ---
+# --- GretagMacbeth i1Display 1/2, Sequel Imaging MonacoOPTIX & Pantone Huey ---
 SUBSYSTEM=="usb", ATTR{idVendor}=="0971", ATTR{idProduct}=="2003", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0670", ATTR{idProduct}=="0001", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0971", ATTR{idProduct}=="2005", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0971", ATTRS{idProduct}=="2005", MODE="0660", TAG+="uaccess"
 

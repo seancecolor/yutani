@@ -347,7 +347,7 @@ if [[ "$INSTALL_UDEV" -eq 1 ]]; then
     fi
     if command -v udevadm >/dev/null 2>&1; then
         $SUDO_CMD udevadm control --reload-rules
-        for vid in 085c 0765 0971 273f 04db; do
+        for vid in 085c 0765 0971 0670 273f 04db; do
             $SUDO_CMD udevadm trigger --subsystem-match=usb --attr-match="idVendor=${vid}" || true
         done
         $SUDO_CMD udevadm trigger --subsystem-match=hidraw || true
