@@ -114,6 +114,13 @@ run_as_real_user() {
     fi
 }
 
+# Auto-detect pre-built release tarball (no Cargo.toml, pre-built ./yutani present)
+PREBUILT_MODE=0
+if [[ ! -f "${SCRIPT_DIR}/Cargo.toml" ]] && [[ -x "${SCRIPT_DIR}/${BIN_NAME}" ]]; then
+    PREBUILT_MODE=1
+    SKIP_BUILD=1
+fi
+
 # In --update mode, skip dnf/udev steps if current udev rule is already installed
 if [[ "$UPDATE_MODE" -eq 1 ]]; then
     INSTALL_DEPS=0
@@ -145,20 +152,28 @@ fi
 # 1. Check / Install Nobara & Fedora DNF Build + Runtime Dependencies
 # ------------------------------------------------------------------------------
 if [[ "$INSTALL_DEPS" -eq 1 ]] && command -v dnf >/dev/null 2>&1; then
-    REQUIRED_PKGS=(
-        gcc
-        pkgconf-pkg-config
-        systemd-devel
-        libusb1-devel
-        hidapi-devel
-        lcms2-devel
-        wayland-devel
-        libxkbcommon-devel
-        mesa-libEGL-devel
-        colord
-    )
-    if ! command -v cargo >/dev/null 2>&1; then
-        REQUIRED_PKGS+=(cargo rust)
+    if [[ "$PREBUILT_MODE" -eq 1 ]]; then
+        REQUIRED_PKGS=(
+            libusb1
+            lcms2
+            colord
+        )
+    else
+        REQUIRED_PKGS=(
+            gcc
+            pkgconf-pkg-config
+            systemd-devel
+            libusb1-devel
+            hidapi-devel
+            lcms2-devel
+            wayland-devel
+            libxkbcommon-devel
+            mesa-libEGL-devel
+            colord
+        )
+        if ! command -v cargo >/dev/null 2>&1; then
+            REQUIRED_PKGS+=(cargo rust)
+        fi
     fi
 
     MISSING_PKGS=()
@@ -193,7 +208,16 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     run_as_real_user cargo build --release
 fi
 
-RELEASE_BIN="${SCRIPT_DIR}/target/release/${BIN_NAME}"
+if [[ "$PREBUILT_MODE" -eq 1 ]]; then
+    RELEASE_BIN="${SCRIPT_DIR}/${BIN_NAME}"
+    echo "${cyan}> Detected pre-built release archive — installing ${RELEASE_BIN} directly.${reset}"
+elif [[ -f "${SCRIPT_DIR}/target/release/${BIN_NAME}" ]]; then
+    RELEASE_BIN="${SCRIPT_DIR}/target/release/${BIN_NAME}"
+elif [[ -x "${SCRIPT_DIR}/${BIN_NAME}" ]]; then
+    RELEASE_BIN="${SCRIPT_DIR}/${BIN_NAME}"
+else
+    RELEASE_BIN="${SCRIPT_DIR}/target/release/${BIN_NAME}"
+fi
 if [[ ! -f "$RELEASE_BIN" ]]; then
     echo "[!] Error: Release binary not found at ${RELEASE_BIN}" >&2
     exit 1
