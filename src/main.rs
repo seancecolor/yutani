@@ -4,6 +4,7 @@
 mod driver;
 mod gui;
 mod icc;
+mod wayland_cm;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -123,6 +124,37 @@ fn main() -> Result<()> {
                             "  • {} : {} [{}]{}",
                             mon.connector, mon.model_name, mon.manufacturer_id, matched
                         );
+                    }
+                }
+                println!();
+                match wayland_cm::probe_wayland_cm_outputs() {
+                    Ok(report) => {
+                        println!(
+                            "Wayland Color Management: {}",
+                            report.capabilities.summary_line()
+                        );
+                        if report.outputs.is_empty() {
+                            println!("  (no wl_output globals reported)");
+                        } else {
+                            for out in report.outputs {
+                                let info_str = out
+                                    .color_info
+                                    .as_ref()
+                                    .map(|i| i.summary_line())
+                                    .unwrap_or_else(|| String::from("no image description info"));
+                                if out.output_description.is_empty() {
+                                    println!("  • {} : {}", out.output_name, info_str);
+                                } else {
+                                    println!(
+                                        "  • {} ({}) : {}",
+                                        out.output_name, out.output_description, info_str
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("Wayland Color Management: unavailable ({e})");
                     }
                 }
             }

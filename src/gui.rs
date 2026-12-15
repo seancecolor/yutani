@@ -12,6 +12,7 @@ use crate::icc::{
     xyz_to_lab, CalibrationMeasurements, ColorGamut, DetectedEdidMonitor, DisplayTarget,
     EotfConfig, IccTrcMode, VcgtSummary, VerificationPatchReading,
 };
+use crate::wayland_cm::{PatchTagSpec, WaylandColorOverlay, WaylandVerifyTagMode};
 
 /// Package version from `Cargo.toml`, displayed on the main console and embedded in debug logs.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,7 +42,7 @@ pub fn run_gui() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_yutani_theme(&cc.egui_ctx);
-            Box::new(YutaniApp::new())
+            Box::new(YutaniApp::new(cc))
         }),
     )
 }
@@ -1238,6 +1239,8 @@ fn format_reading_detail(r: &XyzReading) -> String {
 fn build_complete_debug_log(
     session: Option<&ColorimeterWorker>,
     wayland_env_status: &str,
+    wayland_cm_status: &str,
+    wayland_verify_tag_mode: WaylandVerifyTagMode,
     status_log: &str,
     display_target: DisplayTarget,
     custom_display_name: Option<&str>,
@@ -1291,6 +1294,12 @@ fn build_complete_debug_log(
         std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| String::from("<unset>"))
     );
     let _ = writeln!(out, "Wayland / CMS Probe : {wayland_env_status}");
+    let _ = writeln!(out, "Wayland CM v1       : {wayland_cm_status}");
+    let _ = writeln!(
+        out,
+        "Wayland CM Patch    : {}",
+        wayland_verify_tag_mode.display_label()
+    );
     let _ = writeln!(out, "Current Status Line : {status_log}");
     let _ = writeln!(out);
 
@@ -2585,6 +2594,10 @@ struct YutaniApp {
     status_log: String,
     wayland_env_status: String,
     kwin_active_icc: Option<Option<String>>,
+    wayland_cm: Option<WaylandColorOverlay>,
+    wayland_cm_fallback_reason: String,
+    wayland_verify_tag_mode: WaylandVerifyTagMode,
+    active_wl_cm_patch_label: Option<String>,
     last_single_read: Option<XyzReading>,
     last_calibration: Option<(
         CalibrationMeasurements,
@@ -2617,20 +2630,36 @@ struct YutaniApp {
 }
 
 impl YutaniApp {
-    fn new() -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let default_display = DisplayTarget::default();
         let now = Instant::now();
         let (wayland_env, kwin_active_icc) = probe_wayland_color_environment();
+        let (wayland_cm, wayland_cm_fallback_reason, wayland_cm_log_line) =
+            match WaylandColorOverlay::try_new(cc) {
+                Ok(overlay) => {
+                    let summary = overlay.status_summary();
+                    (Some(overlay), String::new(), summary)
+                }
+                Err(reason) => {
+                    let msg = format!("fallback to egui FRC ({reason})");
+                    (None, reason, msg)
+                }
+            };
         let mut app = Self {
             session: None,
             started_at: now,
             event_log: vec![
                 format!("[+0000.00s] Yutani v{APP_VERSION} initialized"),
                 format!("[+0000.00s] Wayland/CMS: {wayland_env}"),
+                format!("[+0000.00s] Wayland CM v1: {wayland_cm_log_line}"),
             ],
             status_log: String::from("SYSTEM READY. INITIALISING INSTRUMENT LINK..."),
             wayland_env_status: wayland_env,
             kwin_active_icc,
+            wayland_cm,
+            wayland_cm_fallback_reason,
+            wayland_verify_tag_mode: WaylandVerifyTagMode::default(),
+            active_wl_cm_patch_label: None,
             last_single_read: None,
             last_calibration: None,
             last_calibrated_profile: None,
@@ -2665,6 +2694,24 @@ impl YutaniApp {
         let (status, kwin_icc) = probe_wayland_color_environment();
         self.wayland_env_status = status;
         self.kwin_active_icc = kwin_icc;
+        if let Some(wl_cm) = &mut self.wayland_cm {
+            wl_cm.refresh_preferred_description();
+        }
+    }
+
+    fn wayland_cm_status_string(&self) -> String {
+        if let Some(wl_cm) = &self.wayland_cm {
+            if let Some(err) = wl_cm.last_error() {
+                format!("{} [WARN: {err}]", wl_cm.status_summary())
+            } else {
+                wl_cm.status_summary()
+            }
+        } else {
+            format!(
+                "UNAVAILABLE ({}) — using egui 4x4 Bayer FRC",
+                self.wayland_cm_fallback_reason
+            )
+        }
     }
 
     fn active_custom_name(&self) -> Option<&str> {
@@ -2745,9 +2792,12 @@ impl YutaniApp {
                     )
                 });
                 let cal_data = override_cal.or(fallback_cal);
+                let wl_cm_status = self.wayland_cm_status_string();
                 let content = build_complete_debug_log(
                     self.session.as_ref(),
                     &self.wayland_env_status,
+                    &wl_cm_status,
+                    self.wayland_verify_tag_mode,
                     &self.status_log,
                     self.display_target,
                     custom_opt.as_deref(),
@@ -3001,6 +3051,15 @@ impl eframe::App for YutaniApp {
             self.theme_applied = true;
         }
 
+        if let Some(wl_cm) = &mut self.wayland_cm {
+            wl_cm.poll_events();
+        }
+
+        // Desired Wayland `wp_color_manager_v1` subsurface patch state for this frame.
+        // Populated only during `OsdAlignment` and `Measuring`; leaving it `None` automatically
+        // unmaps the patch subsurface when returning to any UI phase.
+        let mut desired_wl_patch: Option<([i32; 4], [f64; 3], PatchTagSpec)> = None;
+
         // Global ESC key aborts fullscreen placement, measurement, or boot sequence
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !matches!(self.phase, AppPhase::Dashboard) {
@@ -3022,6 +3081,11 @@ impl eframe::App for YutaniApp {
         let current_dark_avg = self.dark_patch_averaging;
         let current_frc_dither = self.ten_bit_frc_dither;
         let current_frame_parity = self.frame_counter;
+        let current_wl_tag_mode = self.wayland_verify_tag_mode;
+        let current_target_nits = self.target_nits;
+        let wl_cm_available = self.wayland_cm.is_some();
+        let wl_cm_status_line = self.wayland_cm_status_string();
+        let active_wl_label_snapshot = self.active_wl_cm_patch_label.clone();
         let next_refine_pass = self
             .last_calibrated_profile
             .as_ref()
@@ -3196,6 +3260,7 @@ impl eframe::App for YutaniApp {
                     ));
                     ui.label("TARGET WHITE   : CIE D65 (x = 0.3127, y = 0.3290)");
                     ui.label(format!("WAYLAND / CMS  : {}", self.wayland_env_status));
+                    ui.label(format!("WAYLAND CM v1  : {wl_cm_status_line}"));
                     ui.label(format!("SENSOR STATUS  : {}", self.status_log));
 
                     if let Some(s) = &self.session {
@@ -3310,6 +3375,21 @@ impl eframe::App for YutaniApp {
                     });
 
                     ui.add_space(6.0);
+                    ui.label(if wl_cm_available {
+                        "WAYLAND COLOR MANAGEMENT (wp_color_manager_v1) PATCH PIPELINE:"
+                    } else {
+                        "WAYLAND COLOR MANAGEMENT (wp_color_manager_v1 UNAVAILABLE — LEGACY FALLBACK):"
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in WaylandVerifyTagMode::ALL {
+                            let is_sel = self.wayland_verify_tag_mode == mode;
+                            if ui.selectable_label(is_sel, mode.button_label()).clicked() {
+                                self.wayland_verify_tag_mode = mode;
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("TARGET PEAK LUMINANCE (OSD):");
                         for &preset in &[80.0, 100.0, 120.0, 160.0, 200.0] {
@@ -3337,7 +3417,11 @@ impl eframe::App for YutaniApp {
                         }
                         if ui.button(" [ PROBE WAYLAND / COLORD ] ").clicked() {
                             self.refresh_wayland_env();
-                            self.push_log(format!("Wayland/CMS Probe: {}", self.wayland_env_status));
+                            let cm_str = self.wayland_cm_status_string();
+                            self.push_log(format!(
+                                "Wayland/CMS Probe: {} | CM v1: {}",
+                                self.wayland_env_status, cm_str
+                            ));
                         }
                         if ui.button(" [ EXPORT DEBUG LOG (.TXT) ] ").clicked() {
                             trigger_export_log_dash = true;
@@ -3619,6 +3703,31 @@ impl eframe::App for YutaniApp {
                                     self.wayland_env_status
                                 ));
                             }
+                            let planned_cm_line = if !wl_cm_available {
+                                format!("3. Wayland CM v1: {wl_cm_status_line}")
+                            } else {
+                                match current_wl_tag_mode.resolve_patch_tag(
+                                    active_run_mode == RunMode::VerifyActive,
+                                    current_trc_mode,
+                                    current_gamut,
+                                    current_eotf,
+                                    current_target_nits,
+                                    current_display.is_oled(),
+                                ) {
+                                    Some(PatchTagSpec::OutputPassThrough) => format!(
+                                        "3. Wayland CM v1: OUTPUT PASS-THROUGH (32-bit SPB) // {wl_cm_status_line}"
+                                    ),
+                                    Some(PatchTagSpec::TargetParametric { .. }) => format!(
+                                        "3. Wayland CM v1: PARAMETRIC TARGET [{} / {}] (32-bit SPB) // {wl_cm_status_line}",
+                                        current_gamut.display_label(),
+                                        current_eotf.display_label()
+                                    ),
+                                    None => String::from(
+                                        "3. Wayland CM v1: LEGACY EGUI FRC MODE (override active)",
+                                    ),
+                                }
+                            };
+                            ui.label(planned_cm_line);
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 if active_run_mode == RunMode::Calibrate
@@ -3651,6 +3760,9 @@ impl eframe::App for YutaniApp {
                     let (status, kwin_icc) = probe_wayland_color_environment();
                     self.wayland_env_status = status;
                     self.kwin_active_icc = kwin_icc;
+                    if let Some(wl_cm) = &mut self.wayland_cm {
+                        wl_cm.refresh_preferred_description();
+                    }
                     ctx.request_repaint();
                 } else if cancel {
                     if let Some(s) = &mut self.session {
@@ -3710,7 +3822,7 @@ impl eframe::App for YutaniApp {
                         let painter = ui.painter();
                         let amber = egui::Color32::from_rgb(255, 180, 40);
 
-                        // Pure 100% White (255, 255, 255) patch in the exact center for the Spyder sensor
+                        // Pure 100% White (1.0, 1.0, 1.0) patch in the exact center for the sensor.
                         let patch_size = egui::vec2(300.0, 300.0);
                         let patch_rect = egui::Rect::from_center_size(center, patch_size);
                         painter.rect_filled(patch_rect, 0.0, egui::Color32::WHITE);
@@ -3719,6 +3831,19 @@ impl eframe::App for YutaniApp {
                             0.0,
                             egui::Stroke::new(2.0_f32, amber),
                         );
+
+                        if wl_cm_available && current_wl_tag_mode != WaylandVerifyTagMode::LegacyEgui {
+                            desired_wl_patch = Some((
+                                [
+                                    patch_rect.left().round() as i32,
+                                    patch_rect.top().round() as i32,
+                                    patch_rect.width().round().max(1.0) as i32,
+                                    patch_rect.height().round().max(1.0) as i32,
+                                ],
+                                [1.0, 1.0, 1.0],
+                                PatchTagSpec::OutputPassThrough,
+                            ));
+                        }
 
                         // Top telemetry HUD (outside the center optical patch)
                         ui.vertical(|ui| {
@@ -3732,9 +3857,14 @@ impl eframe::App for YutaniApp {
                             ui.separator();
 
                             ui.horizontal(|ui| {
+                                let cm_badge = if let Some(ref lbl) = active_wl_label_snapshot {
+                                    lbl.as_str()
+                                } else {
+                                    "LEGACY EGUI SURFACE"
+                                };
                                 ui.label(format!(
-                                    "TARGET LUMINANCE: {:.0} cd/m²  |  TARGET WHITE: CIE D65 (x=0.3127, y=0.3290, 6504K)  |  SAMPLES: {}",
-                                    self.target_nits, *read_count
+                                    "TARGET LUMINANCE: {:.0} cd/m²  |  TARGET WHITE: CIE D65 (x=0.3127, y=0.3290, 6504K)  |  SAMPLES: {}  |  PATCH: {}",
+                                    self.target_nits, *read_count, cm_badge
                                 ));
                             });
 
@@ -3952,6 +4082,51 @@ impl eframe::App for YutaniApp {
                             current_frc_dither,
                         );
 
+                        // When `wp_color_manager_v1` is available and enabled, drive the optical
+                        // patch via our 32-bit `wp_single_pixel_buffer_v1` child subsurface tagged
+                        // with either the output's current image description (pass-through) or a
+                        // parametric target image description (end-to-end verification).
+                        if wl_cm_available {
+                            if let Some(tag_spec) = current_wl_tag_mode.resolve_patch_tag(
+                                active_run_mode == RunMode::VerifyActive,
+                                current_trc_mode,
+                                current_gamut,
+                                current_eotf,
+                                current_target_nits,
+                                current_display.is_oled(),
+                            ) {
+                                // In Fullscreen mode, leave the top 40 logical px uncovered so the
+                                // status/abort HUD bar remains readable above the sensor aperture.
+                                let sub_rect = if current_windowed_apl {
+                                    patch_rect
+                                } else {
+                                    let top_pad = 40.0_f32.min(screen_rect.height() * 0.1);
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(screen_rect.left(), screen_rect.top() + top_pad),
+                                        screen_rect.max,
+                                    )
+                                };
+                                desired_wl_patch = Some((
+                                    [
+                                        sub_rect.left().round() as i32,
+                                        sub_rect.top().round() as i32,
+                                        sub_rect.width().round().max(1.0) as i32,
+                                        sub_rect.height().round().max(1.0) as i32,
+                                    ],
+                                    spec.exact_rgb,
+                                    tag_spec,
+                                ));
+                            }
+                        }
+
+                        let pipeline_badge = if let Some(ref lbl) = active_wl_label_snapshot {
+                            lbl.as_str()
+                        } else if dither_active {
+                            "10-BIT FRC DITHER"
+                        } else {
+                            "8-BIT INTEGER"
+                        };
+
                         // Small top-left corner status outside the center sensor zone
                         egui::Frame::default()
                             .fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200))
@@ -3967,11 +4142,7 @@ impl eframe::App for YutaniApp {
                                     } else {
                                         "FULLSCREEN"
                                     },
-                                    if dither_active {
-                                        "10-BIT FRC DITHER"
-                                    } else {
-                                        "8-BIT INTEGER"
-                                    }
+                                    pipeline_badge
                                 ));
                             });
                     });
@@ -4484,6 +4655,8 @@ impl eframe::App for YutaniApp {
                             let content = build_complete_debug_log(
                                 self.session.as_ref(),
                                 &self.wayland_env_status,
+                                &wl_cm_status_line,
+                                current_wl_tag_mode,
                                 &self.status_log,
                                 self.display_target,
                                 custom_name_opt.as_deref(),
@@ -4697,6 +4870,26 @@ impl eframe::App for YutaniApp {
                     self.phase = AppPhase::Dashboard;
                 }
             }
+        }
+
+        // Synchronize the Wayland `wp_color_manager_v1` patch subsurface with this frame's phase.
+        // Only active during `OsdAlignment` and `Measuring`; automatically hidden on all other
+        // phases or when returning to Dashboard/Report.
+        if let Some((rect_logical, exact_rgb, tag_spec)) = desired_wl_patch {
+            if let Some(wl_cm) = &mut self.wayland_cm {
+                let prev = self.active_wl_cm_patch_label.clone();
+                self.active_wl_cm_patch_label = wl_cm.show_patch(rect_logical, exact_rgb, tag_spec);
+                if self.active_wl_cm_patch_label != prev {
+                    ctx.request_repaint();
+                }
+            } else {
+                self.active_wl_cm_patch_label = None;
+            }
+        } else {
+            if let Some(wl_cm) = &mut self.wayland_cm {
+                wl_cm.hide_patch();
+            }
+            self.active_wl_cm_patch_label = None;
         }
     }
 }

@@ -8,11 +8,11 @@
   <strong>A Wayland-native display profiler &amp; 3&times;1024 VCGT ICC generator in Rust.</strong><br/>
   <em>Building Better Colors.</em><br/>
   <a href="https://yutanisite-production.up.railway.app"><strong>Website &amp; Downloads</strong></a> &middot;
-  <a href="https://github.com/seancecolor/yutani/releases/latest"><strong>Latest Release (v1.1.0)</strong></a>
+  <a href="https://github.com/seancecolor/yutani/releases/latest"><strong>Latest Release (v1.1.1)</strong></a>
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.1.0-FFB428?style=flat-square&labelColor=0E0C08" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.1.1-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-5AEBB8?style=flat-square&labelColor=0E0C08" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%2F%20Wayland-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="Language" src="https://img.shields.io/badge/rust-2021-F54B40?style=flat-square&labelColor=0E0C08" />
@@ -43,7 +43,10 @@
   - **Closed-Loop Multi-Pass Refinement (`Pass 2+`)**: Composes measured post-ICC verification residuals onto the active `vcgt` LUT (with safety clamping, shadow gating, and double-correction protection) while preserving the original uncalibrated panel primaries in `rXYZ/gXYZ/bXYZ`, outputting dated `_PassN.icc` profiles.
   - **Dated ICC Metadata**: Automatically embeds the `YYYY-MM-DD` creation date in generated ICC filenames and profile description tags.
   - **Optional D65-Neutral 3&times;3 CCMX**: Panel spectral compensation matrices for QD-OLED, PFS/KSF W-LED IPS, and RGB OLED emission spectra.
-- **Wayland / KWin Color Management Awareness**
+- **Wayland Color Management (`wp_color_manager_v1`) &amp; KWin Integration**
+  - **Native `wp_color_manager_v1` Patch Subsurface (`32-bit` `wp_single_pixel_buffer_v1` + `wp_viewporter`)**: Renders measurement patches on a dedicated child `wl_subsurface` (avoiding Mesa/Vulkan WSI `surface_exists` collisions) with true 32-bit UNORM per-channel stimulus and live `wp_color_management_surface_feedback_v1` output colorimetry telemetry:
+    - **Calibration &amp; OSD Alignment Pass-Through**: Tags the patch surface with the output's current preferred `wp_image_description_v1` so the compositor executes a natural 1:1 pass-through without special bypass code paths.
+    - **Parametric End-to-End Verification**: Tags post-ICC verification patches with a parametric `wp_image_description_v1` (`Rec.709` / `Display P3` + `BT.1886` / `Pure Power` / `sRGB`) in `Strict Target EOTF` or `Force Parametric Verify` mode to validate the compositor's real color-managed transform, with automatic fallback to output pass-through or `egui` 4&times;4 Bayer FRC dithering on older compositors.
   - Probes per-output KWin ICC state via `kscreen-doctor -o` (and `colormgr`) to warn if an ICC profile is still active before calibration, and guards verification/refinement passes to ensure the target profile is actually loaded.
   - Selectable ICC `rTRC/gTRC/bTRC` modes tailored for KWin Wayland:
     - **sRGB Pass-Through TRC** *(default)*: Writes IEC sRGB into `rTRC/gTRC/bTRC` with KWin sRGB pre-compensation while `vcgt` applies the full target EOTF—guarantees 1:1 shadow pass-through with zero compositor shadow lift in KWin and sRGB-tagged apps.
@@ -142,8 +145,8 @@ sudo apt install ./yutani_*_amd64.deb
 Built on Rocky Linux 9 (`glibc 2.34`) for broad compatibility across modern Wayland distributions:
 
 ```bash
-tar -xzf yutani-v1.1.0-linux-x86_64.tar.gz
-cd yutani-v1.1.0-linux-x86_64
+tar -xzf yutani-v1.1.1-linux-x86_64.tar.gz
+cd yutani-v1.1.1-linux-x86_64
 ./install.sh          # System-wide (/usr/local/bin + udev rules)
 # or for immutable distros (Bazzite / Aurora / Silverblue):
 ./install.sh --user   # User-local (~/.local/bin, no sudo required)
@@ -285,6 +288,7 @@ yutani/
 │   ├── main.rs                     # CLI entry point (clap) and GUI dispatch
 │   ├── gui.rs                      # Retro CRT amber egui/wgpu UI, FRC patch renderer, graphs & workflows
 │   ├── icc.rs                      # BT.1886/EOTF math, PCHIP 3x1024 VCGT solver, CIEDE2000 & lcms2 writer
+│   ├── wayland_cm.rs               # Native wp_color_manager_v1 + 32-bit single-pixel subsurface patch pipeline
 │   └── driver/
 │       ├── mod.rs                  # Multi-vendor instrument registry and USB/HID detection
 │       ├── usb.rs                  # libusb bus discovery for all supported VID:PIDs

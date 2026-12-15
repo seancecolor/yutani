@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build and attach packages to (e.g. v1.1.0)'
+        description: 'Existing release tag to build and attach packages to (e.g. v1.1.1)'
         required: true
         type: string
 
