@@ -20,7 +20,7 @@
 
 ---
 
-**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives USB colorimeters directly via `libusb` as a self-contained Rust binary with built-in USB drivers—combining Yutani's hardware-verified native Datacolor SpyderX/SpyderX2/SpyderPro (2024) driver with multi-vendor colorimeter drivers from [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs)—and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
+**Yutani** is a standalone, Wayland-native monitor calibration and ICC profiling tool built in Rust for Linux (with first-class KDE Plasma 6 / KWin and Nobara/Fedora integration). It drives USB colorimeters directly via `libusb` as a self-contained Rust binary with built-in USB drivers; combining Yutani's hardware-verified native Datacolor SpyderX/SpyderX2/SpyderPro (2024) driver with multi-vendor colorimeter drivers from [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs) and renders a retro amber CRT terminal interface (`egui` + `wgpu` on Wayland) to measure, calibrate, and verify OLED and IPS displays.
 
 ## Features
 
