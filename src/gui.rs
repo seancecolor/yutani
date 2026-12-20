@@ -1338,11 +1338,7 @@ fn build_complete_debug_log(
         let _ = writeln!(
             out,
             "Driver Status       : {}",
-            if s.experimental {
-                "experimental (emulation-tested via colorimeter-driver)"
-            } else {
-                "hardware-verified native"
-            }
+            s.backend.experimental_note()
         );
         let _ = writeln!(
             out,
@@ -3293,8 +3289,9 @@ impl eframe::App for YutaniApp {
                         ui.label(format!("DARK OFFSET    : {bcal_str}"));
                         if s.experimental {
                             ui.label(format!(
-                                "DRIVER NOTE    : {} via colorimeter-driver (experimental / emulation-tested)",
-                                s.backend.label()
+                                "DRIVER NOTE    : {} ({})",
+                                s.backend.label(),
+                                s.backend.experimental_note()
                             ));
                         }
                     }

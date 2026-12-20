@@ -109,7 +109,7 @@ if [[ "$INSTALL_UDEV" -eq 1 ]]; then
     fi
     if command -v udevadm >/dev/null 2>&1; then
         $SUDO_CMD udevadm control --reload-rules || true
-        $SUDO_CMD udevadm trigger --subsystem-match=usb --subsystem-match=hidraw || true
+        $SUDO_CMD udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --subsystem-match=tty || true
     fi
 fi
 

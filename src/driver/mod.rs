@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use hidapi::{DeviceInfo, HidApi};
 
+pub mod colorimetry_research;
 pub mod session;
 pub mod spyder;
 pub mod usb;
@@ -38,6 +39,8 @@ pub const DATACOLOR_VID: u16 = 0x085c;
 pub enum DriverBackend {
     /// Yutani's hardware-verified native SpyderX / SpyderX2 / SpyderPro (2024) protocol.
     NativeSpyderX,
+    /// Native POSIX CDC-ACM serial driver for Colorimetry Research CR-100/120/250/300 probes.
+    ColorimetryResearch,
     /// `colorimeter-driver::spyd2` — Datacolor Spyder3 / Spyder4 / Spyder5.
     SpyderLegacy,
     /// `colorimeter-driver::i1disp` — X-Rite ColorMunki Smile / GretagMacbeth i1Display 1 & 2.
@@ -58,6 +61,7 @@ impl DriverBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::NativeSpyderX => "native (Yutani SpyderX/X2)",
+            Self::ColorimetryResearch => "native (Colorimetry Research Serial)",
             Self::SpyderLegacy => "colorimeter-driver (spyd2)",
             Self::I1Disp => "colorimeter-driver (i1disp)",
             Self::Huey => "colorimeter-driver (huey)",
@@ -71,9 +75,26 @@ impl DriverBackend {
     pub fn is_native_spyderx(self) -> bool {
         matches!(self, Self::NativeSpyderX)
     }
+
+    pub fn experimental_note(self) -> &'static str {
+        match self {
+            Self::NativeSpyderX => "hardware-verified native",
+            Self::ColorimetryResearch => "experimental (protocol-tested native serial driver)",
+            _ => "experimental (emulation-tested via colorimeter-driver)",
+        }
+    }
 }
 
-/// Metadata for every USB colorimeter model recognised by Yutani.
+/// Host bus transport used to discover and communicate with an instrument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstrumentTransport {
+    /// Direct USB (`libusb`) or HID (`hidraw`) matched by VID:PID.
+    Usb,
+    /// USB CDC-ACM virtual serial port (`/dev/ttyACM*`) identified via ASCII protocol.
+    SerialCdc,
+}
+
+/// Metadata for every colorimeter / spectroradiometer model recognised by Yutani.
 #[derive(Clone, Copy, Debug)]
 pub struct InstrumentSpec {
     /// Short CLI key (used with `--device <key>`).
@@ -82,7 +103,8 @@ pub struct InstrumentSpec {
     pub pid: u16,
     pub name: &'static str,
     pub backend: DriverBackend,
-    /// True for emulation-tested `colorimeter-driver` backends not yet verified on real hardware.
+    pub transport: InstrumentTransport,
+    /// True for backends not yet verified on physical hardware.
     pub experimental: bool,
 }
 
@@ -98,6 +120,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0a00,
         name: "Datacolor SpyderX",
         backend: DriverBackend::NativeSpyderX,
+        transport: InstrumentTransport::Usb,
         experimental: false,
     },
     InstrumentSpec {
@@ -106,6 +129,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0a0a,
         name: "Datacolor SpyderX2",
         backend: DriverBackend::NativeSpyderX,
+        transport: InstrumentTransport::Usb,
         experimental: false,
     },
     InstrumentSpec {
@@ -114,7 +138,45 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0a0b,
         name: "Datacolor SpyderPro (2024)",
         backend: DriverBackend::NativeSpyderX,
+        transport: InstrumentTransport::Usb,
         experimental: false,
+    },
+    // --- Colorimetry Research (CR-100 / CR-120 / CR-250 / CR-300) via native CDC-ACM Serial ---
+    InstrumentSpec {
+        key: "cr100",
+        vid: colorimetry_research::COLORIMETRY_RESEARCH_VID,
+        pid: 0x0000,
+        name: "Colorimetry Research CR-100",
+        backend: DriverBackend::ColorimetryResearch,
+        transport: InstrumentTransport::SerialCdc,
+        experimental: true,
+    },
+    InstrumentSpec {
+        key: "cr120",
+        vid: colorimetry_research::COLORIMETRY_RESEARCH_VID,
+        pid: 0x0000,
+        name: "Colorimetry Research CR-120",
+        backend: DriverBackend::ColorimetryResearch,
+        transport: InstrumentTransport::SerialCdc,
+        experimental: true,
+    },
+    InstrumentSpec {
+        key: "cr250",
+        vid: colorimetry_research::COLORIMETRY_RESEARCH_VID,
+        pid: 0x0000,
+        name: "Colorimetry Research CR-250",
+        backend: DriverBackend::ColorimetryResearch,
+        transport: InstrumentTransport::SerialCdc,
+        experimental: true,
+    },
+    InstrumentSpec {
+        key: "cr300",
+        vid: colorimetry_research::COLORIMETRY_RESEARCH_VID,
+        pid: 0x0000,
+        name: "Colorimetry Research CR-300",
+        backend: DriverBackend::ColorimetryResearch,
+        transport: InstrumentTransport::SerialCdc,
+        experimental: true,
     },
     // --- Datacolor Legacy (Spyder3 / Spyder4 / Spyder5) via colorimeter-driver ---
     InstrumentSpec {
@@ -123,6 +185,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0300,
         name: "Datacolor Spyder3",
         backend: DriverBackend::SpyderLegacy,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -131,6 +194,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0400,
         name: "Datacolor Spyder4",
         backend: DriverBackend::SpyderLegacy,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -139,6 +203,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0500,
         name: "Datacolor Spyder5",
         backend: DriverBackend::SpyderLegacy,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     // --- X-Rite / Calibrite / GretagMacbeth / Pantone ---
@@ -148,6 +213,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x5020,
         name: "X-Rite / Calibrite i1Display Pro (i1d3)",
         backend: DriverBackend::I1D3,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -156,6 +222,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x5021,
         name: "Calibrite Display Pro / Plus HL (i1d3)",
         backend: DriverBackend::I1D3,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -164,6 +231,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x6003,
         name: "X-Rite ColorMunki Smile",
         backend: DriverBackend::I1Disp,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -172,6 +240,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x2003,
         name: "GretagMacbeth i1Display 1 / 2",
         backend: DriverBackend::I1Disp,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -180,6 +249,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x0001,
         name: "Sequel Imaging MonacoOPTIX",
         backend: DriverBackend::I1Disp,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -188,6 +258,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x2005,
         name: "Pantone Huey",
         backend: DriverBackend::Huey,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -196,6 +267,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0xd092,
         name: "X-Rite DTP92",
         backend: DriverBackend::Dtp92,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -204,6 +276,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0xd094,
         name: "X-Rite DTP94",
         backend: DriverBackend::Dtp92,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     // --- Hughski ColorHug ---
@@ -213,6 +286,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x1001,
         name: "Hughski ColorHug",
         backend: DriverBackend::ColorHug,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     InstrumentSpec {
@@ -221,6 +295,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x1004,
         name: "Hughski ColorHug2",
         backend: DriverBackend::ColorHug,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
     // --- HCFR ---
@@ -230,6 +305,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
         pid: 0x005b,
         name: "HCFR Colorimeter",
         backend: DriverBackend::Hcfr,
+        transport: InstrumentTransport::Usb,
         experimental: true,
     },
 ];
@@ -238,7 +314,7 @@ pub const KNOWN_INSTRUMENTS: &[InstrumentSpec] = &[
 pub fn known_instrument(vid: u16, pid: u16) -> Option<&'static InstrumentSpec> {
     KNOWN_INSTRUMENTS
         .iter()
-        .find(|spec| spec.vid == vid && spec.pid == pid)
+        .find(|spec| spec.transport == InstrumentTransport::Usb && spec.vid == vid && spec.pid == pid)
 }
 
 /// Look up an instrument spec by its CLI key (case-insensitive, with common aliases).
@@ -248,6 +324,10 @@ pub fn instrument_by_key(key: &str) -> Option<&'static InstrumentSpec> {
         "spydx2" => "spyderx2",
         "spyder2024" => "spyderpro",
         "spyd2" => "spyder3",
+        "cr-100" => "cr100",
+        "cr-120" => "cr120",
+        "cr-250" => "cr250",
+        "cr-300" => "cr300",
         other => other,
     };
     KNOWN_INSTRUMENTS.iter().find(|spec| spec.key == canonical)
@@ -323,6 +403,9 @@ pub fn detect(list_all: bool) -> Result<()> {
         }
     }
 
+    // Sweep 3: USB CDC-ACM serial scan — covers Colorimetry Research CR-100/120/250/300 probes.
+    found += colorimetry_research::detect_serial();
+
     if found == 0 {
         println!("No recognised colorimeter found.");
         println!();
@@ -333,15 +416,19 @@ pub fn detect(list_all: bool) -> Result<()> {
             } else {
                 " [verified]"
             };
+            let id_col = match spec.transport {
+                InstrumentTransport::Usb => format!("{:04x}:{:04x}", spec.vid, spec.pid),
+                InstrumentTransport::SerialCdc => format!("{:04x}:cdc ", spec.vid),
+            };
             println!(
-                "  • {:<10} {:04x}:{:04x}  {}{}",
-                spec.key, spec.vid, spec.pid, spec.name, tag
+                "  • {:<10} {}  {}{}",
+                spec.key, id_col, spec.name, tag
             );
         }
         println!();
         println!("Checklist:");
         println!("  • Meter plugged directly into the machine, not through an unpowered hub?");
-        println!("  • Does `lsusb` list your colorimeter's VID:PID?");
+        println!("  • Does `lsusb` list your colorimeter's VID:PID (or `/dev/ttyACM*` for CR-100/CR-300)?");
         println!("  • Udev rule installed (/etc/udev/rules.d/60-yutani-colorimeters.rules) and meter replugged?");
         println!("  • Run `yutani detect --all` to dump every HID device.");
     } else {
@@ -362,12 +449,14 @@ mod tests {
         let mut vid_pids = HashSet::new();
         for spec in KNOWN_INSTRUMENTS {
             assert!(keys.insert(spec.key), "duplicate key: {}", spec.key);
-            assert!(
-                vid_pids.insert((spec.vid, spec.pid)),
-                "duplicate VID:PID {:04x}:{:04x}",
-                spec.vid,
-                spec.pid
-            );
+            if spec.transport == InstrumentTransport::Usb {
+                assert!(
+                    vid_pids.insert((spec.vid, spec.pid)),
+                    "duplicate VID:PID {:04x}:{:04x}",
+                    spec.vid,
+                    spec.pid
+                );
+            }
         }
     }
 
@@ -394,6 +483,10 @@ mod tests {
         assert_eq!(instrument_by_key("colorhug2").unwrap().vid, 0x273f);
         assert_eq!(instrument_by_key("i1d3-hl").unwrap().pid, 0x5021);
         assert_eq!(instrument_by_key("monaco").unwrap().vid, 0x0670);
+        assert_eq!(instrument_by_key("cr100").unwrap().backend, DriverBackend::ColorimetryResearch);
+        assert_eq!(instrument_by_key("cr-100").unwrap().key, "cr100");
+        assert_eq!(instrument_by_key("CR-300").unwrap().key, "cr300");
+        assert_eq!(instrument_by_key("cr250").unwrap().transport, InstrumentTransport::SerialCdc);
         assert!(instrument_by_key("nonexistent").is_none());
     }
 }

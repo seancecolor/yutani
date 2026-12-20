@@ -14,6 +14,7 @@ use colorimeter_driver::transport::RusbTransport;
 use colorimeter_driver::Colorimeter;
 use rusb::{Context as LibUsb, UsbContext};
 
+use super::colorimetry_research::{self, CrSession};
 use super::spyder::{CmdSet, SpyderSession, XyzReading};
 use super::{instrument_by_key, known_instrument, DriverBackend, InstrumentSpec};
 
@@ -39,10 +40,11 @@ pub struct InstrumentMetadata {
     pub experimental: bool,
 }
 
-/// Active colorimeter session backed either by Yutani's native SpyderX driver
-/// or by a `colorimeter-driver` backend.
+/// Active colorimeter session backed by Yutani's native SpyderX driver,
+/// Yutani's native Colorimetry Research CDC-ACM serial driver, or a `colorimeter-driver` backend.
 pub enum ColorimeterSession {
     NativeSpyder(SpyderSession),
+    ColorimetryResearch(CrSession),
     External {
         meta: InstrumentMetadata,
         device: Box<dyn Colorimeter>,
@@ -50,17 +52,30 @@ pub enum ColorimeterSession {
 }
 
 impl ColorimeterSession {
-    /// Discover and open a supported USB colorimeter.
+    /// Discover and open a supported USB or serial CDC-ACM colorimeter/spectroradiometer.
     ///
     /// When `filter_key` is `None`, prefers Yutani's native SpyderX/X2/Pro driver
     /// if multiple instruments are connected, otherwise opens the first recognised
-    /// colorimeter found on the USB bus.
+    /// USB or Colorimetry Research serial instrument found.
     pub fn open(filter_key: Option<&str>) -> Result<Self> {
+        // Explicit Colorimetry Research key (`cr`, `cr100`, `cr-100`, `cr300`, ...) or `/dev/ttyACM*` path.
+        if let Some(key) = filter_key {
+            if colorimetry_research::is_cr_device_arg(key) {
+                let normalized = if key.starts_with("/dev/") || key.eq_ignore_ascii_case("cr") {
+                    key
+                } else {
+                    instrument_by_key(key).map(|s| s.key).unwrap_or(key)
+                };
+                let cr = CrSession::open_matching(Some(normalized))?;
+                return Ok(Self::ColorimetryResearch(cr));
+            }
+        }
+
         let wanted_spec = if let Some(key) = filter_key {
             let Some(spec) = instrument_by_key(key) else {
                 let keys: Vec<&str> = super::KNOWN_INSTRUMENTS.iter().map(|s| s.key).collect();
                 bail!(
-                    "unknown device key '{key}'. Supported keys: {}",
+                    "unknown device key '{key}'. Supported keys: {} (or a serial path like /dev/ttyACM0)",
                     keys.join(", ")
                 );
             };
@@ -99,8 +114,16 @@ impl ColorimeterSession {
                     wanted.pid
                 );
             }
+            // Fall back to Colorimetry Research CDC-ACM serial instruments (`/dev/ttyACM*`).
+            match CrSession::open_matching(None) {
+                Ok(cr) => return Ok(Self::ColorimetryResearch(cr)),
+                Err(cr_err) if colorimetry_research::has_likely_cr_serial_port() => {
+                    return Err(cr_err);
+                }
+                Err(_) => {}
+            }
             bail!(
-                "no recognised colorimeter found — run `yutani detect` to check USB permissions and supported devices"
+                "no recognised colorimeter found — run `yutani detect` to check USB/serial permissions and supported devices"
             );
         }
 
@@ -152,7 +175,7 @@ impl ColorimeterSession {
         };
 
         let device: Box<dyn Colorimeter> = match spec.backend {
-            DriverBackend::NativeSpyderX => unreachable!(),
+            DriverBackend::NativeSpyderX | DriverBackend::ColorimetryResearch => unreachable!(),
             DriverBackend::SpyderLegacy => {
                 let d = colorimeter_driver::spyd2::Spyd2Device::open(transport)
                     .map_err(|e| anyhow!("{} init failed: {e}", spec.name))?;
@@ -280,6 +303,25 @@ impl ColorimeterSession {
                 supports_dark_cal: true,
                 experimental: false,
             },
+            Self::ColorimetryResearch(cr) => InstrumentMetadata {
+                key: cr.key,
+                vid_pid: cr.vid_pid,
+                model_name: cr.model_name.clone(),
+                protocol_name: cr.protocol_summary(),
+                backend: DriverBackend::ColorimetryResearch,
+                firmware_version: cr.firmware_version.clone(),
+                serial_number: cr.serial_number.clone(),
+                integration_ms: 0,
+                matrix: [[0.0; 3]; 3],
+                secondary_matrix: [[0.0; 3]; 3],
+                setup_off: [0.0; 3],
+                secondary_setup_off: [0.0; 3],
+                has_matrix: false,
+                has_secondary_matrix: false,
+                has_raw_counts: false,
+                supports_dark_cal: false,
+                experimental: true,
+            },
             Self::External { meta, .. } => meta.clone(),
         }
     }
@@ -288,6 +330,10 @@ impl ColorimeterSession {
     pub fn calibrate_black(&mut self) -> Result<[f64; 3]> {
         match self {
             Self::NativeSpyder(s) => s.calibrate_black(),
+            Self::ColorimetryResearch(cr) => bail!(
+                "Dark-current zeroing (bcal) is only required on SpyderX-family instruments; {} handles dark compensation internally",
+                cr.model_name
+            ),
             Self::External { meta, .. } => bail!(
                 "Dark-current zeroing (bcal) is only required on SpyderX-family instruments; {} handles dark compensation internally",
                 meta.model_name
@@ -299,6 +345,7 @@ impl ColorimeterSession {
     pub fn measure(&mut self) -> Result<XyzReading> {
         match self {
             Self::NativeSpyder(s) => s.measure(),
+            Self::ColorimetryResearch(cr) => cr.measure(),
             Self::External { meta, device } => {
                 let xyz = device
                     .measure_xyz()
@@ -325,6 +372,7 @@ impl ColorimeterSession {
     pub fn measure_adaptive(&mut self, dark_averaging: bool) -> Result<XyzReading> {
         match self {
             Self::NativeSpyder(s) => s.measure_adaptive(dark_averaging),
+            Self::ColorimetryResearch(cr) => cr.measure_adaptive(dark_averaging),
             Self::External { .. } => {
                 let first = self.measure()?;
                 // For generic XYZ colorimeters, average 3 samples below 1.5 cd/m² to reduce shadow noise.
@@ -395,7 +443,23 @@ impl ColorimeterSession {
             println!("  Integration   : {} ms", meta.integration_ms);
         }
         if meta.experimental {
-            println!("  Status        : experimental (emulation-tested via colorimeter-driver)");
+            println!("  Status        : {}", meta.backend.experimental_note());
+        }
+        if let Self::ColorimetryResearch(ref cr) = session {
+            println!("  Serial Port   : {}", cr.port_path);
+            println!("  Type          : {}", cr.instrument_type.label());
+            if let Some(ref ap) = cr.aperture {
+                println!("  Aperture      : {ap}");
+            }
+            if let Some(speed) = cr.speed {
+                println!("  Speed         : {}", speed.label());
+            }
+            if let Some(ref calib) = cr.user_calib_summary {
+                println!("  Calibration   : {calib}");
+            }
+            if let Some(ref filters) = cr.active_filters {
+                println!("  Active Filter : {filters}");
+            }
         }
         if meta.has_matrix {
             println!("  Factory 3x3 Matrix (sensor -> XYZ):");

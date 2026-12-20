@@ -62,13 +62,17 @@
 
 ## Supported Hardware
 
-### Colorimeters
+### Colorimeters &amp; Spectroradiometers
 
-| Instrument | CLI Key | USB VID:PID | Driver Backend | Status |
+| Instrument | CLI Key | Transport / ID | Driver Backend | Status |
 | :--- | :---: | :---: | :--- | :--- |
 | Datacolor SpyderX | `spyderx` | `085c:0a00` | Native Yutani (`spyder`) | Implemented |
 | Datacolor SpyderX2 Elite / Ultra | `spyderx2` | `085c:0a0a` | Native Yutani (`spyder`) | **Verified (FW `5.50`)** |
 | Datacolor Spyder / SpyderPro (2024) | `spyderpro` | `085c:0a0b` | Native Yutani (`spyder`) | **Verified (FW `6.00`)** |
+| Colorimetry Research CR-100 | `cr100` | `2799` CDC-ACM (`/dev/ttyACM*`) | Native Yutani (`colorimetry_research`) | Experimental *(protocol-tested)* |
+| Colorimetry Research CR-120 | `cr120` | `2799` CDC-ACM (`/dev/ttyACM*`) | Native Yutani (`colorimetry_research`) | Experimental *(protocol-tested)* |
+| Colorimetry Research CR-250 | `cr250` | `2799` CDC-ACM (`/dev/ttyACM*`) | Native Yutani (`colorimetry_research`) | Experimental *(protocol-tested)* |
+| Colorimetry Research CR-300 | `cr300` | `2799` CDC-ACM (`/dev/ttyACM*`) | Native Yutani (`colorimetry_research`) | Experimental *(protocol-tested)* |
 | Datacolor Spyder3 | `spyder3` | `085c:0300` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
 | Datacolor Spyder4 | `spyder4` | `085c:0400` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
 | Datacolor Spyder5 | `spyder5` | `085c:0500` | `colorimeter-driver` (`spyd2`) | Experimental (emulation-tested) |
@@ -85,7 +89,8 @@
 | Calibrite Display Pro / Plus HL | `i1d3-hl` | `0765:5021` | `colorimeter-driver` (`i1d3`) | Experimental *(unlocked units only)* |
 
 > **Notes on experimental drivers:**
-> - All non-SpyderX backends are provided by the upstream [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs) crate and were validated against its ArgyllCMS emulator test suite rather than physical hardware; real-world feedback and bug reports are welcome.
+> - **Colorimetry Research (CR-100 / CR-120 / CR-250 / CR-300):** Native POSIX USB CDC-ACM serial driver implementing the CR Remote Communication Protocol (v1.36) over `/dev/ttyACM*` (`115200 8N1`, RTS/CTS). Preserves onboard CR-100 Matrix/Match calibrations and CR-300 Speed settings (never issues `SM Reset`), handles OLED unmeasurable-black codes (`-304`/`-305`) gracefully, and supports explicit `--device cr100`, `--device cr300`, or `--device /dev/ttyACM0` selection. Validated with protocol mock tests; awaiting physical hardware verification.
+> - All `colorimeter-driver` backends are provided by the upstream [`swick/colorimeters-rs`](https://github.com/swick/colorimeters-rs) crate and were validated against its ArgyllCMS emulator test suite rather than physical hardware; real-world feedback and bug reports are welcome.
 > - **i1Display Pro / Calibrite (`i1d3`) caveat:** Upstream `colorimeter-driver` does not yet implement the OEM challenge-response unlock sequence, so retail units that power up locked will report `LOCKED` until upstream adds unlock support.
 > - Built-in panel CCMX matrices are tuned for SpyderX-family sensors and are automatically disabled for other meters in CLI mode (and off by default in GUI mode).
 
