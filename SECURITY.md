@@ -2,7 +2,7 @@
 
 Yutani is designed for display calibration in professional color grading, post-production, and VFX environments, with security practices aligned to the **Motion Picture Association (MPA) Content Security Best Practices** and the **Trusted Partner Network (TPN)** guidelines for studio software applications.
 
-> **Scope note:** Yutani is an independent open-source project (Apache-2.0) and does not claim formal TPN facility assessment or TPN+ Shield certification. This policy documents Yutani's security architecture, studio hardening guidance, and vulnerability management SLAs so facility security teams can evaluate and deploy it within TPN-audited workflows.
+> **Organization & TPN Status:** Yutani is developed and maintained by **Visitant Media LLC**, which holds **TPN Blue Shield** status (MPA Content Security Best Practices self-assessment via TPN+). Yutani itself is distributed as open-source software (Apache-2.0); this policy documents Yutani's security architecture, studio hardening guidance, and vulnerability management SLAs so facility security teams can evaluate and deploy it within TPN-governed workflows.
 
 ---
 
