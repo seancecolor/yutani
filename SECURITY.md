@@ -25,7 +25,7 @@ Report suspected security issues privately using either channel:
 
 1. **GitHub Private Vulnerability Reporting (preferred):**
    [https://github.com/seancecolor/yutani/security/advisories/new](https://github.com/seancecolor/yutani/security/advisories/new)
-2. **Direct security contact:** `andrew@visitantmedia.com` (please include `[SECURITY] Yutani` in the subject line)
+2. **Direct security contact:** `andrew@visitantmedia.com` (please include `[SECURITY] Yutani` in the subject line, and enable end-to-end encryption on the email if available)
 
 Please include:
 * Affected Yutani version, Linux distribution, and desktop/compositor version.
