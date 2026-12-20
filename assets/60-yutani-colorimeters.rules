@@ -37,3 +37,8 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="273f", ATTRS{idProduct
 
 # --- HCFR Colorimeter ---
 SUBSYSTEM=="usb", ATTR{idVendor}=="04db", ATTR{idProduct}=="005b", MODE="0660", TAG+="uaccess"
+
+# --- Colorimetry Research CR-100 / CR-120 / CR-250 / CR-300 (USB CDC-ACM serial) ---
+SUBSYSTEM=="usb", ATTR{idVendor}=="2799", MODE="0660", TAG+="uaccess"
+KERNEL=="ttyACM*", SUBSYSTEM=="tty", ATTRS{idVendor}=="2799", MODE="0660", TAG+="uaccess"
+KERNEL=="ttyUSB*", SUBSYSTEM=="tty", ATTRS{idVendor}=="2799", MODE="0660", TAG+="uaccess"

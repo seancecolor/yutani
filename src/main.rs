@@ -18,14 +18,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan USB and HID buses for supported colorimeters
+    /// Scan USB, HID, and serial CDC-ACM buses for supported colorimeters
     Detect {
         #[arg(long)]
         all: bool,
     },
-    /// Probe a connected colorimeter and take a diagnostic sample reading
+    /// Probe a connected colorimeter or spectroradiometer and take a diagnostic sample reading
     Probe {
-        /// Optional device key (e.g. spyderx2, spyderpro, spyder5, i1d2, smile, huey, colorhug, i1d3, dtp94, hcfr)
+        /// Optional device key (e.g. spyderx2, spyderpro, cr100, cr300, spyder5, i1d2, smile, huey, colorhug, i1d3, dtp94, hcfr, or /dev/ttyACM0)
         #[arg(long)]
         device: Option<String>,
     },

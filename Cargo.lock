@@ -3274,6 +3274,7 @@ dependencies = [
  "eframe",
  "hidapi",
  "lcms2",
+ "libc",
  "raw-window-handle 0.6.2",
  "rusb",
  "thiserror 2.0.21",
