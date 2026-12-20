@@ -126,7 +126,7 @@ pub enum DisplayTarget {
     // --- LG OLED & UltraFine ---
     /// LG OLED C2 / C3 / C4 / G4 — 4K WOLED client/grading TV.
     LgOledC,
-    /// LG UltraFine 32EP950 — 31.5" 4K JOLED RGB OLED reference monitor.
+    /// LG UltraFine 32EP950 / 27EP950 — 27"/31.5" 4K JOLED RGB OLED reference monitor.
     Lg32Ep950,
 
     // --- Sony Professional ---
@@ -264,7 +264,7 @@ impl DisplayTarget {
             "dm242" | "dm241" | "dm240" | "fsi-dm242" => Self::FsiDm242,
             "dm220" | "fsi-dm220" => Self::FsiDm220,
             "lg-oled" | "lgoled" | "c2" | "c3" | "c4" | "g3" | "g4" => Self::LgOledC,
-            "32ep950" | "lg-32ep950" | "27ep950" => Self::Lg32Ep950,
+            "32ep950" | "lg-32ep950" | "27ep950" | "lg-27ep950" => Self::Lg32Ep950,
             "bvm-hx310" | "hx310" | "hx3110" | "bvm-hx3110" => Self::SonyBvmHx310,
             "pvm-x2400" | "pvm-x1800" | "pvm-x3200" | "x2400" => Self::SonyPvmX2400,
             "cg319x" | "cg3100x" | "eizo-cg319x" => Self::EizoCg319X,
@@ -394,7 +394,7 @@ impl DisplayTarget {
             Self::FsiDm242 => "Flanders Scientific DM241 / DM242",
             Self::FsiDm220 => "Flanders Scientific DM220",
             Self::LgOledC => "LG OLED C2 / C3 / C4 / G4",
-            Self::Lg32Ep950 => "LG UltraFine 32EP950",
+            Self::Lg32Ep950 => "LG UltraFine 32EP950 / 27EP950",
             Self::SonyBvmHx310 => "Sony BVM-HX310 / HX3110",
             Self::SonyPvmX2400 => "Sony PVM-X2400",
             Self::EizoCg319X => "EIZO ColorEdge CG319X / CG3100X",
@@ -423,7 +423,7 @@ impl DisplayTarget {
             Self::FsiDm242 => "24.0\" FHD 10-Bit Broadcast IPS (PFS W-LED)",
             Self::FsiDm220 => "21.6\" FHD RGB OLED Reference (True Zero-Black)",
             Self::LgOledC => "4K WRBG WOLED Reference / Client TV (True Zero-Black)",
-            Self::Lg32Ep950 => "31.5\" 4K JOLED RGB OLED (True Zero-Black)",
+            Self::Lg32Ep950 => "27\"/31.5\" 4K JOLED RGB OLED (True Zero-Black)",
             Self::SonyBvmHx310 => "31.0\" 4K Dual-Layer Trimaster LCD (0.001 cd/m² Black)",
             Self::SonyPvmX2400 => "24.0\" 4K Trimaster IPS Grading Monitor",
             Self::EizoCg319X => "31.1\" DCI-4K Wide-Gamut IPS (~1500:1 Contrast)",
@@ -452,7 +452,7 @@ impl DisplayTarget {
             Self::FsiDm242 => "Flanders Scientific DM241 / DM242 (24\" IPS)",
             Self::FsiDm220 => "Flanders Scientific DM220 (21.6\" RGB OLED)",
             Self::LgOledC => "LG OLED C2 / C3 / C4 / G4 (WOLED)",
-            Self::Lg32Ep950 => "LG UltraFine 32EP950 (31.5\" RGB OLED)",
+            Self::Lg32Ep950 => "LG UltraFine 32EP950 / 27EP950 (RGB OLED)",
             Self::SonyBvmHx310 => "Sony BVM-HX310 / HX3110 (Dual-Layer LCD)",
             Self::SonyPvmX2400 => "Sony PVM-X2400 (24\" Trimaster IPS)",
             Self::EizoCg319X => "EIZO ColorEdge CG319X / CG3100X (31\" IPS)",

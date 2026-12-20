@@ -103,7 +103,7 @@ Any monitor can be calibrated with Yutani. The built-in presets configure defaul
 | **Flanders Scientific** | `dm242` | Flanders Scientific DM241 / DM242 | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
 | **Flanders Scientific** | `dm220` | Flanders Scientific DM220 | RGB OLED | 100 cd/m&sup2; | Enabled |
 | **LG** | `lg-oled` | LG OLED C2 / C3 / C4 / G4 | WOLED | 100 cd/m&sup2; | Enabled |
-| **LG** | `32ep950` | LG UltraFine 32EP950 | RGB OLED (JOLED) | 100 cd/m&sup2; | Enabled |
+| **LG** | `32ep950` | LG UltraFine 32EP950 / 27EP950 | RGB OLED (JOLED) | 100 cd/m&sup2; | Enabled |
 | **Sony** | `bvm-hx310` | Sony BVM-HX310 / HX3110 | Dual-Layer LCD | 100 cd/m&sup2; | Disabled |
 | **Sony** | `pvm-x2400` | Sony PVM-X2400 | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
 | **EIZO** | `cg319x` | EIZO ColorEdge CG319X / CG3100X | PFS W-LED IPS | 100 cd/m&sup2; | Disabled |
