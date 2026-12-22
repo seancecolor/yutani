@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# YUTANI WAYLAND DISPLAY PROFILER v1.1.2 — NOBARA / FEDORA LINUX INSTALLER
+# YUTANI WAYLAND DISPLAY PROFILER v1.1.2 — LINUX SOURCE INSTALLER
 # ==============================================================================
 # Builds and installs the Yutani binary, multi-size CRT Amber icons, KDE Plasma /
 # Wayland .desktop launcher, Desktop shortcut, and USB colorimeter udev rules.
-# Works cleanly whether invoked as `./install-nobara.sh` or `sudo ./install-nobara.sh`.
+# Works cleanly whether invoked as `./install-yutani.sh` or `sudo ./install-yutani.sh`.
 #
 # Usage:
-#   ./install-nobara.sh [OPTIONS]
+#   ./install-yutani.sh [OPTIONS]
 #
 # Options:
 #   --update                 Pull latest git changes, rebuild, and update binary in-place
@@ -134,7 +134,7 @@ cyan=$'\033[38;2;90;235;190m'
 reset=$'\033[0m'
 
 echo "${amber}========================================================================${reset}"
-echo "${amber}  Y U T A N I   W A Y L A N D   //   NOBARA LINUX INSTALLER (v${VERSION})  ${reset}"
+echo "${amber}  Y U T A N I   W A Y L A N D   //   LINUX INSTALLER (v${VERSION})        ${reset}"
 echo "${amber}========================================================================${reset}"
 echo "  Target User : ${REAL_USER} (${REAL_HOME})"
 

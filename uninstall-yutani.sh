@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# YUTANI WAYLAND DISPLAY PROFILER — UNINSTALLER FOR NOBARA / FEDORA LINUX
+# YUTANI WAYLAND DISPLAY PROFILER — LINUX UNINSTALLER
 # ==============================================================================
 
 set -euo pipefail

@@ -154,32 +154,33 @@ cd yutani-v1.1.2-linux-x86_64
 
 Unplug and replug your colorimeter after installing udev rules.
 
-### Build from Source on Nobara / Fedora Linux
+### Build from Source (Nobara / Fedora / Linux)
 
-The included Nobara/Fedora installer builds the release binary from source, installs native dependencies via `dnf`, exports multi-size CRT amber icons, sets up the KDE Plasma / FreeDesktop launcher and Desktop shortcut, and installs udev rules for non-root USB access:
+The included source installer builds the release binary from source, checks/installs native `dnf` dependencies on Fedora/Nobara/Rocky, exports multi-size CRT amber icons, sets up the KDE Plasma / FreeDesktop launcher and Desktop shortcut, and installs udev rules for non-root USB access:
 
 ```bash
 git clone https://github.com/seancecolor/yutani.git
 cd yutani
-./install-nobara.sh
+./install-yutani.sh
 ```
 
 **Installer options:**
 
 ```bash
-./install-nobara.sh --update               # Pull latest git changes, rebuild, and update in-place
-./install-nobara.sh --system               # Install system-wide to /usr/local & /usr/share (default)
-./install-nobara.sh --user                 # Install user-local only (~/.local) without sudo
-./install-nobara.sh --no-deps              # Skip dnf build dependency checks
-./install-nobara.sh --no-udev              # Skip installing /etc/udev/rules.d/60-yutani-colorimeters.rules
-./install-nobara.sh --no-desktop-shortcut  # Do not create a ~/Desktop launcher
-./install-nobara.sh --skip-build           # Install existing target/release/yutani without rebuilding
+./update-yutani.sh                         # Pull latest git changes, rebuild (--locked), and update in-place
+./install-yutani.sh --update               # Equivalent to ./update-yutani.sh
+./install-yutani.sh --system               # Install system-wide to /usr/local & /usr/share (default)
+./install-yutani.sh --user                 # Install user-local only (~/.local) without sudo
+./install-yutani.sh --no-deps              # Skip dnf build dependency checks
+./install-yutani.sh --no-udev              # Skip installing /etc/udev/rules.d/60-yutani-colorimeters.rules
+./install-yutani.sh --no-desktop-shortcut  # Do not create a ~/Desktop launcher
+./install-yutani.sh --skip-build           # Install existing target/release/yutani without rebuilding
 ```
 
 To uninstall cleanly (preserving generated ICC profiles in `~/.local/share/icc`):
 
 ```bash
-./uninstall-nobara.sh
+./uninstall-yutani.sh
 ```
 
 ### Manual Build (Other Linux Distributions)
@@ -295,8 +296,9 @@ yutani/
 │       ├── spyder.rs               # Native hardware-verified SpyderX / SpyderX2 / SpyderPro driver
 │       └── session.rs              # Unified ColorimeterSession & async ColorimeterWorker (native + colorimeter-driver)
 ├── install.sh                      # Universal Linux installer (Rocky, Fedora, Ubuntu, Debian, Arch, Bazzite)
-├── install-nobara.sh               # Automated Nobara / Fedora source build & updater
-├── uninstall-nobara.sh             # Clean uninstaller (preserves ICC profiles)
+├── install-yutani.sh               # Automated Linux source build & installer (with dnf support on Fedora/Nobara/Rocky)
+├── update-yutani.sh                # In-place source updater (wrapper for install-yutani.sh --update)
+├── uninstall-yutani.sh             # Clean uninstaller (preserves ICC profiles)
 ├── packaging/
 │   └── rpm/yutani.spec             # Cross-RPM spec (Rocky 9/10, Fedora, Nobara, openSUSE)
 └── .github/workflows/

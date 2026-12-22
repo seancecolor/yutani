@@ -77,7 +77,7 @@ jobs:
           STAGE="dist/yutani-${TAG}-linux-x86_64"
           mkdir -p "${STAGE}/assets"
           cp target/release/yutani "${STAGE}/yutani"
-          cp README.md install.sh install-nobara.sh uninstall-nobara.sh "${STAGE}/"
+          cp README.md install.sh install-yutani.sh uninstall-yutani.sh update-yutani.sh "${STAGE}/"
           cp assets/60-yutani-colorimeters.rules assets/yutani.calibration.desktop assets/yutani.svg "${STAGE}/assets/"
           tar -czf "dist/yutani-${TAG}-linux-x86_64.tar.gz" -C dist "yutani-${TAG}-linux-x86_64"
           rm -rf "${STAGE}"
