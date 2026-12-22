@@ -442,14 +442,18 @@ fn parse_fw_and_serial(init_resp: &[u8]) -> (String, String) {
     (String::from("unknown"), String::from("unknown"))
 }
 
-fn read_f32_le(bytes: &[u8], offset: usize) -> f64 {
+fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f64> {
     let arr = [
         bytes[offset],
         bytes[offset + 1],
         bytes[offset + 2],
         bytes[offset + 3],
     ];
-    f32::from_le_bytes(arr) as f64
+    let val = f32::from_le_bytes(arr) as f64;
+    if !val.is_finite() {
+        bail!("non-finite IEEE-754 float in device calibration EEPROM at offset {offset}");
+    }
+    Ok(val)
 }
 
 fn parse_calibration(
@@ -471,17 +475,17 @@ fn parse_calibration(
             for r in 0..3 {
                 for c in 0..3 {
                     let idx = 15 + (c * 3 + r) * 4;
-                    matrix[r][c] = read_f32_le(cal, idx);
+                    matrix[r][c] = read_f32_le(cal, idx)?;
                     let sec_idx = 51 + (c * 3 + r) * 4;
-                    secondary_matrix[r][c] = read_f32_le(cal, sec_idx);
+                    secondary_matrix[r][c] = read_f32_le(cal, sec_idx)?;
                 }
             }
             // 3 (gain, off) pairs starting at byte 87
             let mut gain = [1.0f64; 3];
             let mut offset = [0.0f64; 3];
             for i in 0..3 {
-                gain[i] = read_f32_le(cal, 87 + i * 8);
-                offset[i] = read_f32_le(cal, 87 + i * 8 + 4);
+                gain[i] = read_f32_le(cal, 87 + i * 8)?;
+                offset[i] = read_f32_le(cal, 87 + i * 8 + 4)?;
             }
             Ok((v1, v2, matrix, secondary_matrix, gain, offset))
         }
@@ -495,7 +499,7 @@ fn parse_calibration(
             for r in 0..3 {
                 for c in 0..3 {
                     let idx = 9 + (c * 3 + r) * 4;
-                    matrix[r][c] = read_f32_le(cal, idx);
+                    matrix[r][c] = read_f32_le(cal, idx)?;
                 }
             }
             Ok((v1, v2, matrix, matrix, [1.0; 3], [0.0; 3]))
@@ -714,13 +718,18 @@ pub fn probe() -> Result<()> {
                 let meas = transact(&handle, &meas_cmd, meas_resp_len)?;
                 hexdump(&format!("← EP {EP_IN:#04x} measure read"), &meas);
 
+                if meas.len() < 11 {
+                    bail!("measurement response too short ({} bytes)", meas.len());
+                }
+
                 let mut raw = [0u16; 3];
                 let mut sec_raw = [0u16; 3];
                 let mut ch = [0.0f64; 3];
                 for i in 0..3 {
                     raw[i] = u16::from_be_bytes([meas[5 + i * 2], meas[6 + i * 2]]);
                     let net = (raw[i] as f64 - setup_off[i]).max(0.0);
-                    ch[i] = net / gain[i] + offset[i];
+                    let g = if gain[i].abs() > 1e-9 { gain[i] } else { 1.0 };
+                    ch[i] = net / g + offset[i];
                 }
                 if meas.len() >= 17 {
                     for i in 0..3 {
@@ -771,5 +780,24 @@ pub fn reset(handle: &DeviceHandle<LibUsb>) -> Result<()> {
         )
         .context("spyder reset control transfer failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_calibration_rejects_short_and_non_finite_payloads() {
+        assert!(parse_calibration(CmdSet::SpyderX, &[0u8; 46]).is_err());
+        assert!(parse_calibration(CmdSet::SpyderX2, &[0u8; 112]).is_err());
+
+        let mut bad_x = vec![0u8; 47];
+        bad_x[9..13].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_calibration(CmdSet::SpyderX, &bad_x).is_err());
+
+        let mut bad_x2 = vec![0u8; 113];
+        bad_x2[87..91].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(parse_calibration(CmdSet::SpyderX2, &bad_x2).is_err());
+    }
 }
 

@@ -168,6 +168,11 @@ fn main() -> Result<()> {
                 srgb,
                 no_ccmx,
             } => {
+                if !gamma.is_finite() || !(0.5..=5.0).contains(&gamma) {
+                    anyhow::bail!(
+                        "invalid --gamma value ({gamma}): expected a finite number in [0.5, 5.0]"
+                    );
+                }
                 let target_display = icc::DisplayTarget::from_cli_str(&display);
                 let target_gamut = icc::ColorGamut::from_cli_str(&gamut);
                 let eotf = if srgb {
@@ -226,7 +231,7 @@ fn main() -> Result<()> {
                             white_lum,
                             target_display.fallback_black_nits(),
                             eotf,
-                        );
+                        )?;
                     }
                     Err(e) => {
                         println!(
@@ -240,7 +245,7 @@ fn main() -> Result<()> {
                             target_display.default_target_nits(),
                             target_display.fallback_black_nits(),
                             eotf,
-                        );
+                        )?;
                     }
                 }
             }

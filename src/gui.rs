@@ -2909,9 +2909,9 @@ impl YutaniApp {
             }
         }
 
-        grayscale.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        grayscale.sort_by(|a, b| a.0.total_cmp(&b.0));
         for ch_ramp in &mut primary_ramps {
-            ch_ramp.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            ch_ramp.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
 
         let measurements = CalibrationMeasurements {
@@ -3044,6 +3044,12 @@ impl YutaniApp {
 }
 
 impl eframe::App for YutaniApp {
+    fn on_exit(&mut self) {
+        // Explicitly destroy Wayland CM objects before eframe/winit tears down the foreign
+        // `wl_display` connection, avoiding any use-after-free in `WaylandColorOverlay::drop`.
+        self.wayland_cm = None;
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if !self.theme_applied {

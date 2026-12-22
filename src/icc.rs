@@ -515,12 +515,19 @@ impl DisplayTarget {
     }
 
     /// Human-readable display name for ICC `ProfileDescriptionTag` and UI headers,
-    /// preferring `custom_name` when provided.
+    /// preferring `custom_name` when provided (with control characters stripped).
     pub fn effective_full_name(self, custom_name: Option<&str>) -> String {
         if let Some(raw) = custom_name {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !cleaned.is_empty() {
+                return cleaned;
             }
         }
         self.full_name().to_string()
@@ -781,13 +788,17 @@ pub fn current_date_stamp() -> String {
         }
     }
 
-    let stamp = std::process::Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+    let stamp = ["/usr/bin/date", "/bin/date"]
+        .iter()
+        .find_map(|bin| {
+            std::process::Command::new(bin)
+                .arg("+%Y-%m-%d")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+        })
         .unwrap_or_else(|| {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1407,7 +1418,7 @@ pub fn compute_vcgt_tables(
                     direct_curves[c].push((u.clamp(0.0, 1.0), norm_p));
                 }
                 direct_curves[c].push((1.0, 1.0));
-                direct_curves[c].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                direct_curves[c].sort_by(|a, b| a.0.total_cmp(&b.0));
             }
         }
 
@@ -1469,7 +1480,7 @@ pub fn compute_vcgt_tables(
     let mut clean_curves: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for c in 0..3 {
         let mut pts = channel_curves[c].clone();
-        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-5);
         if pts.first().map(|p| p.0 > 0.001).unwrap_or(true) {
             pts.insert(0, (0.0, 0.0));
@@ -1863,7 +1874,7 @@ pub fn generate_bt1886_profile_with_eotf(
     white_lum: f64,
     black_lum: f64,
     eotf: EotfConfig,
-) {
+) -> Result<()> {
     let trc_curve =
         build_profile_trc_curve(white_lum, black_lum, eotf, IccTrcMode::default());
     let curves = [&trc_curve, &trc_curve, &trc_curve];
@@ -1873,7 +1884,7 @@ pub fn generate_bt1886_profile_with_eotf(
         &gamut.lcms_primaries(),
         &curves,
     )
-    .unwrap();
+    .context("failed to construct lcms2 RGB profile")?;
 
     // Baseline linear VCGT
     let mut ident = Vec::with_capacity(1024);
@@ -1893,8 +1904,9 @@ pub fn generate_bt1886_profile_with_eotf(
     let filename = eotf.filename_for_named(display, custom_name, gamut);
     profile
         .save_profile_to_file(Path::new(&filename))
-        .unwrap();
+        .with_context(|| format!("failed to write {filename}"))?;
     println!("Saved {filename}");
+    Ok(())
 }
 
 /// Internal helper to construct and save a calibrated ICC profile using validated uncalibrated
@@ -2205,6 +2217,10 @@ mod tests {
         assert_eq!(
             DisplayTarget::FsiXmp310.effective_full_name(None),
             "Flanders Scientific XMP310"
+        );
+        assert_eq!(
+            DisplayTarget::Pa32Ucdm.effective_full_name(Some("PA32\x00UCDM\n\x1b[31m")),
+            "PA32UCDM[31m"
         );
     }
 

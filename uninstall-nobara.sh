@@ -51,21 +51,21 @@ if [[ -z "$DESKTOP_DIR" ]] || [[ "$DESKTOP_DIR" == "$REAL_HOME" ]] || [[ "$DESKT
 fi
 
 echo "> Removing user-local Yutani files for ${REAL_USER}..."
-rm -f "${REAL_HOME}/.local/bin/yutani"
-rm -f "${REAL_HOME}/.local/share/applications/${APP_ID}.desktop"
-rm -f "${REAL_HOME}/.local/share/applications/yutani.desktop"
-rm -f "${REAL_HOME}/.local/share/icons/hicolor/scalable/apps/yutani.svg"
-rm -f "${REAL_HOME}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
+run_as_real_user rm -f "${REAL_HOME}/.local/bin/yutani"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/applications/${APP_ID}.desktop"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/applications/yutani.desktop"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/icons/hicolor/scalable/apps/yutani.svg"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
 for sz in 256 128 64 48; do
-    rm -f "${REAL_HOME}/.local/share/icons/hicolor/${sz}x${sz}/apps/yutani.png"
-    rm -f "${REAL_HOME}/.local/share/icons/hicolor/${sz}x${sz}/apps/${APP_ID}.png"
+    run_as_real_user rm -f "${REAL_HOME}/.local/share/icons/hicolor/${sz}x${sz}/apps/yutani.png"
+    run_as_real_user rm -f "${REAL_HOME}/.local/share/icons/hicolor/${sz}x${sz}/apps/${APP_ID}.png"
 done
-rm -f "${REAL_HOME}/.local/share/pixmaps/yutani.png"
-rm -f "${REAL_HOME}/.local/share/pixmaps/${APP_ID}.png"
-rm -f "${DESKTOP_DIR}/${APP_ID}.desktop"
-rm -f "${DESKTOP_DIR}/yutani.desktop"
-rm -f "${REAL_HOME}/Desktop/${APP_ID}.desktop"
-rm -f "${REAL_HOME}/Desktop/yutani.desktop"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/pixmaps/yutani.png"
+run_as_real_user rm -f "${REAL_HOME}/.local/share/pixmaps/${APP_ID}.png"
+run_as_real_user rm -f "${DESKTOP_DIR}/${APP_ID}.desktop"
+run_as_real_user rm -f "${DESKTOP_DIR}/yutani.desktop"
+run_as_real_user rm -f "${REAL_HOME}/Desktop/${APP_ID}.desktop"
+run_as_real_user rm -f "${REAL_HOME}/Desktop/yutani.desktop"
 
 if [[ -f "/usr/local/bin/yutani" ]] || [[ -f "/usr/share/applications/${APP_ID}.desktop" ]] || [[ -f "/etc/udev/rules.d/60-yutani-colorimeters.rules" ]] || [[ -f "/etc/udev/rules.d/60-yutani-spyder.rules" ]]; then
     echo "> Removing system-wide Yutani files & udev rules..."

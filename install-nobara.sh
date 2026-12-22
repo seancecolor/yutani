@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# YUTANI WAYLAND DISPLAY PROFILER v1.1.1 — NOBARA / FEDORA LINUX INSTALLER
+# YUTANI WAYLAND DISPLAY PROFILER v1.1.2 — NOBARA / FEDORA LINUX INSTALLER
 # ==============================================================================
 # Builds and installs the Yutani binary, multi-size CRT Amber icons, KDE Plasma /
 # Wayland .desktop launcher, Desktop shortcut, and USB colorimeter udev rules.
@@ -25,7 +25,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ID="yutani.calibration"
 BIN_NAME="yutani"
-VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' "${SCRIPT_DIR}/Cargo.toml" 2>/dev/null || echo "1.1.1")"
+VERSION="$(awk -F'"' '/^version *=/ { print $2; exit }' "${SCRIPT_DIR}/Cargo.toml" 2>/dev/null || echo "1.1.2")"
 
 UPDATE_MODE=0
 SYSTEM_INSTALL=1
@@ -205,7 +205,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ "$IS_ROOT" -eq 1 ]] && [[ "$REAL_USER" != "root" ]] && [[ -d "${SCRIPT_DIR}/target" ]]; then
         chown -R "${REAL_UID}:${REAL_GID}" "${SCRIPT_DIR}/target" || true
     fi
-    run_as_real_user cargo build --release
+    run_as_real_user cargo build --release --locked
 fi
 
 if [[ "$PREBUILT_MODE" -eq 1 ]]; then
@@ -244,8 +244,7 @@ TARGET_BIN="${BIN_DIR}/${BIN_NAME}"
 SCALABLE_ICON_DIR="${ICON_BASE}/scalable/apps"
 PNG256_ICON_DIR="${ICON_BASE}/256x256/apps"
 
-TMP_WORK_DIR="$(mktemp -d)"
-chmod 0755 "$TMP_WORK_DIR"
+TMP_WORK_DIR="$(run_as_real_user mktemp -d)"
 trap 'rm -rf "$TMP_WORK_DIR"' EXIT
 
 echo "${amber}> Installing binary to ${TARGET_BIN}...${reset}"
@@ -273,8 +272,8 @@ fi
 for sz in 256 128 64 48; do
     ICON_SZ_DIR="${ICON_BASE}/${sz}x${sz}/apps"
     TMP_PNG="${TMP_WORK_DIR}/yutani-${sz}.png"
-    "$RELEASE_BIN" export-icon --output "$TMP_PNG" --size "$sz" >/dev/null
-    chmod 0644 "$TMP_PNG"
+    run_as_real_user "$RELEASE_BIN" export-icon --output "$TMP_PNG" --size "$sz" >/dev/null
+    run_as_real_user chmod 0644 "$TMP_PNG"
     if [[ "$SYSTEM_INSTALL" -eq 1 ]]; then
         $PRIV_CMD install -d -m 0755 "$ICON_SZ_DIR"
         $PRIV_CMD install -m 0644 "$TMP_PNG" "${ICON_SZ_DIR}/yutani.png"
@@ -302,17 +301,22 @@ else
 fi
 
 TMP_DESKTOP="${TMP_WORK_DIR}/${APP_ID}.desktop"
-sed \
-    -e "s|^Exec=yutani$|Exec=${EXEC_LINE}|" \
-    -e "s|^Icon=yutani$|Icon=${PNG256_ICON_DIR}/yutani.png|" \
-    "${SCRIPT_DIR}/assets/${APP_ID}.desktop" > "$TMP_DESKTOP"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "Exec=yutani" ]]; then
+        printf 'Exec=%s\n' "$EXEC_LINE"
+    elif [[ "$line" == "Icon=yutani" ]]; then
+        printf 'Icon=%s\n' "${PNG256_ICON_DIR}/yutani.png"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "${SCRIPT_DIR}/assets/${APP_ID}.desktop" > "$TMP_DESKTOP"
 chmod 0644 "$TMP_DESKTOP"
 
 echo "${amber}> Installing FreeDesktop launcher to ${APP_DIR}/${APP_ID}.desktop...${reset}"
 # Remove any legacy duplicate or stranded launchers so KDE shows one clean entry
 if [[ "$SYSTEM_INSTALL" -eq 1 ]]; then
     $PRIV_CMD rm -f "/usr/share/applications/yutani.desktop"
-    rm -f "${REAL_HOME}/.local/share/applications/yutani.desktop" \
+    run_as_real_user rm -f "${REAL_HOME}/.local/share/applications/yutani.desktop" \
           "${REAL_HOME}/.local/share/applications/${APP_ID}.desktop" || true
     if [[ "$IS_ROOT" -eq 1 ]]; then
         rm -f "/root/.local/bin/yutani" \
@@ -339,11 +343,7 @@ if [[ "$DESKTOP_SHORTCUT" -eq 1 ]]; then
     run_as_real_user rm -f "${DESKTOP_DIR}/yutani.desktop"
     DESKTOP_FILE="${DESKTOP_DIR}/${APP_ID}.desktop"
     echo "${amber}> Creating clickable Desktop icon at ${DESKTOP_FILE}...${reset}"
-    if [[ "$IS_ROOT" -eq 1 ]] && [[ "$REAL_USER" != "root" ]]; then
-        install -o "$REAL_UID" -g "$REAL_GID" -m 0755 "$TMP_DESKTOP" "$DESKTOP_FILE"
-    else
-        install -m 0755 "$TMP_DESKTOP" "$DESKTOP_FILE"
-    fi
+    run_as_real_user install -m 0755 "$TMP_DESKTOP" "$DESKTOP_FILE"
     if command -v gio >/dev/null 2>&1; then
         run_as_real_user gio set "$DESKTOP_FILE" metadata::trusted true >/dev/null 2>&1 || true
     fi

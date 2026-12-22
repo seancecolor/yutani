@@ -94,8 +94,20 @@ for sz in 256 128 64 48; do
     $PRIV_CMD install -m 0644 "$TMP_PNG" "${ICON_SZ_DIR}/${APP_ID}.png"
 done
 
+if [[ "$TARGET_BIN" == *" "* ]]; then
+    EXEC_LINE="\"${TARGET_BIN}\""
+else
+    EXEC_LINE="${TARGET_BIN}"
+fi
+
 TMP_DESKTOP="${TMP_DIR}/${APP_ID}.desktop"
-sed -e "s|^Exec=yutani$|Exec=${TARGET_BIN}|" "${SCRIPT_DIR}/assets/${APP_ID}.desktop" > "$TMP_DESKTOP"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "Exec=yutani" ]]; then
+        printf 'Exec=%s\n' "$EXEC_LINE"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "${SCRIPT_DIR}/assets/${APP_ID}.desktop" > "$TMP_DESKTOP"
 echo "> Installing FreeDesktop launcher to ${APP_DIR}/${APP_ID}.desktop..."
 $PRIV_CMD install -m 0644 "$TMP_DESKTOP" "${APP_DIR}/${APP_ID}.desktop"
 

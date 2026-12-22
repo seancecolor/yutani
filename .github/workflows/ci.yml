@@ -13,6 +13,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux-build-and-test:
     name: Linux Build & Test
@@ -49,3 +52,15 @@ jobs:
         run: |
           cargo build --release --locked
           ./target/release/yutani --version
+
+  security-audit:
+    name: RustSec Dependency Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo.lock against RustSec advisory database
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

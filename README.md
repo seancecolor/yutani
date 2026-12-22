@@ -8,11 +8,11 @@
   <strong>A Wayland-native display profiler &amp; 3&times;1024 VCGT ICC generator in Rust.</strong><br/>
   <em>Building Better Colors.</em><br/>
   <a href="https://yutanisite-production.up.railway.app"><strong>Website &amp; Downloads</strong></a> &middot;
-  <a href="https://github.com/seancecolor/yutani/releases/latest"><strong>Latest Release (v1.1.1)</strong></a>
+  <a href="https://github.com/seancecolor/yutani/releases/latest"><strong>Latest Release (v1.1.2)</strong></a>
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.1.1-FFB428?style=flat-square&labelColor=0E0C08" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.1.2-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-5AEBB8?style=flat-square&labelColor=0E0C08" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%2F%20Wayland-FFB428?style=flat-square&labelColor=0E0C08" />
   <img alt="Language" src="https://img.shields.io/badge/rust-2021-F54B40?style=flat-square&labelColor=0E0C08" />
@@ -145,8 +145,8 @@ sudo apt install ./yutani_*_amd64.deb
 Built on Rocky Linux 9 (`glibc 2.34`) for broad compatibility across modern Wayland distributions:
 
 ```bash
-tar -xzf yutani-v1.1.1-linux-x86_64.tar.gz
-cd yutani-v1.1.1-linux-x86_64
+tar -xzf yutani-v1.1.2-linux-x86_64.tar.gz
+cd yutani-v1.1.2-linux-x86_64
 ./install.sh          # System-wide (/usr/local/bin + udev rules)
 # or for immutable distros (Bazzite / Aurora / Silverblue):
 ./install.sh --user   # User-local (~/.local/bin, no sudo required)

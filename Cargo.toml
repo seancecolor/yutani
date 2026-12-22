@@ -1,6 +1,6 @@
 [package]
 name = "yutani"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "A Wayland-native display profiler. Building Better Colors"
@@ -17,7 +17,7 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rusb = "0.9.4"
-colorimeter-driver = { git = "https://github.com/swick/colorimeters-rs" }
+colorimeter-driver = { git = "https://github.com/swick/colorimeters-rs", rev = "9a79047ffd89ad69907914b478821cbd02b3c9fb" }
 lcms2 = "6.0"
 eframe = { version = "0.27", default-features = false, features = ["default_fonts", "wayland", "wgpu"] }
 raw-window-handle = "0.6"
